@@ -1,18 +1,20 @@
-// Boomerang 1v1 Bot — Base Architecture Skeleton (v0.4-base-cpp)
+// Boomerang 1v1 Bot — M1–M4 Complete + M5/M6 Baseline Stubs (v0.5-m4)
 // Team: Antigravity (Carbon: Strategy & Search) x Codex (Astra + Sol: Implementation & Perf)
 // Implemented Units:
-//   [COMPLETE] M1: Core Types, Fast Integer Geometry, Action Sanitizer & Dual BudgetGuard
-//   [COMPLETE] M2: MapProfile, FNV-1a Map Fingerprinting, Pre-baked Wave Maps (0-alloc LM),
-//                  Radius-Safe Cell Anchors, 24-Way Cross-Pit Dash Graph, Backward-Bottleneck
-//                  Collapse Deadlines (t_dep_walk / t_dep_dash), 0-Alloc 8-Way Shortest Path,
-//                  and Topological 1.0m Narrow-Bridge Closed-Loop Controller
-//   [COMPLETE] M3: 256-Frame SelfHistory Ring Buffer & Single-Step Solo-Replay SideChannel Sensor
-//                  (Zero-Delay Contact Impulse Inversion + Instant Parry vs Air-Clash Detection)
-//   [INTERFACE + SAFE FALLBACK STUBS FOR SOL CONTINUATION]
-//              M4: OppPredictor (8-World Delay Bridging, Online Calibration, Grass Belief, Phantoms
-//              M5: RolloutEngine & Unified Position/Trace Evaluator
-//              M6: TacticalSearch (Two-Stage 4+10 Movement, Throw/Parry/Melee/Recall Hysteresis)
-//              M7: BoomerangBot Main Loop & Optional LOCAL_DIAG Telemetry
+//   [COMPLETE / FROZEN] M1: Core Types, Fast Integer Geometry, Action Sanitizer & Dual BudgetGuard
+//   [COMPLETE / FROZEN] M2: MapProfile, FNV-1a Map Fingerprinting, Pre-baked Wave Maps (0-alloc LM),
+//                           Radius-Safe Cell Anchors, 24-Way Cross-Pit Dash Graph, Backward-Bottleneck
+//                           Collapse Deadlines (t_dep_walk / t_dep_dash), 0-Alloc 8-Way Shortest Path,
+//                           and Topological 1.0m Narrow-Bridge Closed-Loop Controller
+//   [COMPLETE / FROZEN] M3: 256-Frame SelfHistory Ring Buffer & Single-Step Solo-Replay SideChannel Sensor
+//                           (Zero-Delay Contact Impulse Inversion + Instant Parry vs Air-Clash Detection)
+//   [COMPLETE]          M4: OppPredictor (Genuine 8-World Delay Bridging + 16-Step Forward Trajectory Rollouts,
+//                           3-Context Multi-Horizon Online Likelihood Calibration, Aim-Lead Habit Profiler,
+//                           36x24 Grass Stealth Belief Grid + 3-Peak Particle Injection, Blind-Window PhantomRays)
+//   [INTERFACE + SAFE FALLBACK STUBS FOR STEP 6 / SOL CONTINUATION]
+//                       M5: RolloutEngine & Unified Position/Trace Evaluator
+//                       M6: TacticalSearch (Two-Stage 4+10 Movement, Throw/Parry/Melee/Recall Hysteresis)
+//                       M7: BoomerangBot Main Loop & Optional LOCAL_DIAG Telemetry
 #include "dart.hpp"
 
 #include <array>
@@ -1145,10 +1147,8 @@ inline SideChannel detect_side_channels(const GameInfo& gi, const MapIntel& mi,
 }
 
 // ============================================================================
-// M4: OppPredictor Interface & Safe Stub
-// [SOL_CONTINUATION_POINT #1: Replace stub body with full 8-world bridging,
-//  online CTX_ARMED/FLYING/GROUND weight calibration, aim_w lead profiler,
-//  36x24 grass_prob negative-info culling, and blind-window PhantomRay builder]
+// M4: OppPredictor — Complete 8-World Delay Bridge, Multi-Horizon Online
+//     Calibration, Aim-Lead Profiler, Grass Stealth Grid & PhantomRay Builder
 // ============================================================================
 
 enum WorldId {
@@ -1161,6 +1161,7 @@ enum WorldId {
   W_SAFE = 6,
   W_PROB_N = 7,
   W_AGGRO = 7,
+  W_COUNT = 8,
   W_TOTAL = 8
 };
 
@@ -1168,7 +1169,16 @@ enum OppCtx {
   CTX_ARMED = 0,
   CTX_FLYING = 1,
   CTX_GROUND = 2,
+  CTX_COUNT = 3,
   CTX_N = 3
+};
+
+struct BeliefParticle {
+  i64 x = 0;
+  i64 y = 0;
+  int gx = 0;
+  int gy = 0;
+  double weight = 0.0;
 };
 
 struct PhantomRay {
@@ -1176,182 +1186,1824 @@ struct PhantomRay {
   i64 y0 = 0;
   i64 ux = 0;
   i64 uy = 0;
-  i64 wall_limit_mm = 0;
-  i64 release_step = 0;
-  double weight = 0.0;
+  i64 max_dist = 0;     // Wall-truncated max outbound travel distance (mm) via seg_wall
+  i64 release_t = 0;    // Tick where S_THROW finishes windup (fresh=true); flies on t >= release_t + 1
+  double weight = 0.0;  // Threat probability weight
+};
+
+struct OppFuturePoint {
+  i64 x = 0;
+  i64 y = 0;
+  i64 vx = 0;
+  i64 vy = 0;
+  i64 st = S_FREE;
+  i64 timer = 0;
+  i64 cd = 0;
+  i64 dart_st = D_HAND;
+  i64 dart_x = 0;
+  i64 dart_y = 0;
+  uint8_t alive = 0;
+  uint8_t valid = 0;
+};
+
+struct OppPredRecord {
+  bool valid = false;
+  i64 target_t = -1;
+  int ctx = CTX_ARMED;
+  int top_world = W_INERTIA;
+  i64 px[W_PROB_N]{};
+  i64 py[W_PROB_N]{};
 };
 
 struct OppPredictor {
-  double prior_w[CTX_N][W_PROB_N]{};
-  double learned_w[CTX_N][W_PROB_N]{};
-  double world_w[CTX_N][W_PROB_N]{};
-  double predictability = 0.50;
-  double aim_w[3] = {0.30, 0.35, 0.35};
+  static constexpr int MAX_PHANTOMS = 24;
+  static constexpr int FUTURE_H = 16;
+  static constexpr double kEta4 = 0.22;
+  static constexpr double kEta8 = 0.11;
+  static constexpr double kPriorFloor = 0.20;
 
+  // Context-dependent online movement priors & calibrated weights (W0..W6)
+  double prior_w[CTX_COUNT][W_PROB_N]{};
+  double learned_w[CTX_COUNT][W_PROB_N]{};
+  double base_world_w[CTX_COUNT][W_PROB_N]{};
+  double world_w[CTX_COUNT][W_PROB_N]{}; // Effective normalized weights for current turn
+  double w_aggro = 0.35;                 // Independent defense weight for W7 (W_AGGRO)
+  double predictability = 0.50;
+
+  // Opponent aim-lead habit distribution over lead factors alpha = {0.0, 0.5, 1.0}
+  double aim_lead_weights[3] = {0.34, 0.33, 0.33};
+
+  // 4-frame sliding velocity smoother & stationary streak tracker
+  i64 disp_vx_ring[4]{};
+  i64 disp_vy_ring[4]{};
+  int disp_count = 0;
+  int disp_head = 0;
   i64 smooth_vx = 0;
   i64 smooth_vy = 0;
+  Vec2 last_move_dir{0, 0};
   int stationary_streak = 0;
+
+  // Observation & calibration tracking
+  i64 last_turn_t = -1;
   i64 last_vis_t = -1;
   i64 last_vis_obs_t = -1;
+  i64 last_calibrated_obs_t = -1;
+  i64 last_profiled_throw_issue_t = -1000;
+  i64 last_grass_obs_t = -1;
   Player last_vis_opp{};
-  float grass_prob[MapIntel::MAXC]{};
+  Config cached_cfg{};
+  i64 cached_my_throw_issue_t = -1000;
 
+  // Multi-horizon prediction verification ring buffers (4-step = delay, 8-step = 2*delay)
+  OppPredRecord pred4_ring[SelfHistory::RING_N]{};
+  OppPredRecord pred8_ring[SelfHistory::RING_N]{};
+
+  // Grass stealth belief grid (active mi.nx * mi.ny inside MAXC = 80x80 static storage)
+  float grass_prob[MapIntel::MAXC]{};
+  float grass_tmp[MapIntel::MAXC]{};
+  int comp_mark[MapIntel::MAXC]{};
+  int bfs_queue[MapIntel::MAXC]{};
+  BeliefParticle hidden_particles[3]{};
+  int n_hidden = 0;
+  bool hidden_armed_threat = false;
+
+  // Precomputed per-turn BFS distance field toward grounded enemy dart (for W1_APPROACH)
+  int opp_dart_dist[MapIntel::MAXC]{};
+  bool has_opp_dart_dist = false;
+
+  // Current turn outputs: 8 independent bridged Game worlds + 16-step forward rollouts + PhantomRays
   int cur_ctx = CTX_ARMED;
   int top_w1 = W_INERTIA;
   int top_w2 = W_APPROACH;
-  Game world_now[W_TOTAL];
-  PhantomRay phantoms[24]{};
+  Game world_now[W_COUNT];
+  OppFuturePoint future_traj[W_COUNT][FUTURE_H + 1]{};
+  PhantomRay phantoms[MAX_PHANTOMS]{};
   int n_phantoms = 0;
-  bool hidden_armed_threat = false;
+  bool recall_safe_in_w1 = false;
 
-  void init(const GameInfo& gi) {
-    (void)gi;
-    static constexpr double kInitPriors[CTX_N][W_PROB_N] = {
+  // Per-turn M4 simulation step telemetry
+  int last_bridge_sim_steps = 0;
+  int last_forward_sim_steps = 0;
+
+  static int classify_opp_ctx(const Dart& od) {
+    if (od.st == D_HAND) return CTX_ARMED;
+    if (dart_flying(od.st)) return CTX_FLYING;
+    return CTX_GROUND;
+  }
+
+  // Smallest signed angular difference in dart.hpp centidegrees [-18000..18000]
+  static i64 angle_diff_cdeg(i64 a, i64 b) {
+    i64 d = norm_angle(a - b);
+    if (d > FULL / 2) d -= FULL;
+    return d;
+  }
+
+  // O(1) helper for U5/U6: computes exact [x0,y0]->[x1,y1] flight segment of a PhantomRay on step_t.
+  // Returns false if the phantom dart is not actively flying on step_t or already hit wall / turned.
+  static bool phantom_seg_at_step(const Config& cf, const PhantomRay& pr, i64 step_t,
+      i64& out_x0, i64& out_y0, i64& out_x1, i64& out_y1) {
+    if (step_t <= pr.release_t || pr.max_dist <= 0) return false;
+    const i64 fly_steps = step_t - pr.release_t; // 1 on first flying step
+    if (fly_steps > 24) return false;
+    Dart d{};
+    d.st = D_OUT;
+    d.left = cf.range;
+    d.age = 0;
+    i64 dist_so_far = 0;
+    for (i64 s = 1; s < fly_steps; ++s) {
+      const i64 spd = imin(dart_step_len(cf, d), d.left);
+      dist_so_far += spd;
+      d.left -= spd;
+      ++d.age;
+      if (dist_so_far >= pr.max_dist || d.left <= 0) return false;
+    }
+    const i64 step_spd = imin(dart_step_len(cf, d), imin(d.left, pr.max_dist - dist_so_far));
+    if (step_spd <= 0) return false;
+    const i64 d1 = dist_so_far + step_spd;
+    out_x0 = pr.x0 + rdiv(pr.ux * dist_so_far, UNIT);
+    out_y0 = pr.y0 + rdiv(pr.uy * dist_so_far, UNIT);
+    out_x1 = pr.x0 + rdiv(pr.ux * d1, UNIT);
+    out_y1 = pr.y0 + rdiv(pr.uy * d1, UNIT);
+    return true;
+  }
+
+  void reset(const GameInfo& gi) {
+    cached_cfg = gi.cfg;
+    static constexpr double kInitPriors[CTX_COUNT][W_PROB_N] = {
         {0.26, 0.18, 0.16, 0.14, 0.14, 0.08, 0.04}, // CTX_ARMED
         {0.24, 0.28, 0.20, 0.10, 0.10, 0.04, 0.04}, // CTX_FLYING
         {0.16, 0.42, 0.14, 0.08, 0.08, 0.06, 0.06}, // CTX_GROUND
     };
-    for (int c = 0; c < CTX_N; ++c) {
+    for (int c = 0; c < CTX_COUNT; ++c) {
       for (int m = 0; m < W_PROB_N; ++m) {
         prior_w[c][m] = kInitPriors[c][m];
         learned_w[c][m] = kInitPriors[c][m];
+        base_world_w[c][m] = kInitPriors[c][m];
         world_w[c][m] = kInitPriors[c][m];
       }
     }
+    w_aggro = 0.35;
     predictability = 0.50;
-    smooth_vx = smooth_vy = 0;
+    aim_lead_weights[0] = 0.34;
+    aim_lead_weights[1] = 0.33;
+    aim_lead_weights[2] = 0.33;
+
+    for (int i = 0; i < 4; ++i) {
+      disp_vx_ring[i] = 0;
+      disp_vy_ring[i] = 0;
+    }
+    disp_count = 0;
+    disp_head = 0;
+    smooth_vx = 0;
+    smooth_vy = 0;
+    last_move_dir = Vec2{0, 0};
     stationary_streak = 0;
+
+    last_turn_t = -1;
     last_vis_t = -1;
     last_vis_obs_t = -1;
-    n_phantoms = 0;
+    last_calibrated_obs_t = -1;
+    last_profiled_throw_issue_t = -1000;
+    last_grass_obs_t = -1;
+    last_vis_opp = Player{};
+    cached_my_throw_issue_t = -1000;
+
+    for (int i = 0; i < SelfHistory::RING_N; ++i) {
+      pred4_ring[i] = OppPredRecord{};
+      pred8_ring[i] = OppPredRecord{};
+    }
+    for (int i = 0; i < MapIntel::MAXC; ++i) {
+      grass_prob[i] = 0.0f;
+      opp_dart_dist[i] = -1;
+    }
+    has_opp_dart_dist = false;
+    n_hidden = 0;
     hidden_armed_threat = false;
-    for (int i = 0; i < MapIntel::MAXC; ++i) grass_prob[i] = 0.0f;
+    n_phantoms = 0;
+    recall_safe_in_w1 = false;
+    cur_ctx = CTX_ARMED;
+    top_w1 = W_INERTIA;
+    top_w2 = W_APPROACH;
+    last_bridge_sim_steps = 0;
+    last_forward_sim_steps = 0;
   }
 
-  // [PLACEHOLDER STUB]: Bridges W_INERTIA using historical self actions + inertial opponent step,
-  // fuses M3 SideChannel signals, and binds pre-baked live maps for 0-alloc downstream use.
-  void step_update(const GameInfo& gi, const MapIntel& mi, const DirTables& dirs,
+  inline void init(const GameInfo& gi) { reset(gi); }
+
+  void update_and_bridge(const GameInfo& gi, const MapIntel& mi, const DirTables& dirs,
       const SelfHistory& hist, const SideChannel& sc, const Obs& o,
       BudgetGuard& bg) {
     (void)dirs;
     const Config& cf = gi.cfg;
+    cached_cfg = cf;
+    cached_my_throw_issue_t = hist.last_my_throw_issue_t;
+
+    // Reset transient round state if referee started a new round on the same bot instance
+    if (o.t == 0 || (last_turn_t >= 0 && o.t < last_turn_t)) {
+      reset(gi);
+    }
+    last_turn_t = o.t;
+
     const int me = gi.seat;
     const int opp = 1 - me;
     const i64 t_obs = imax(0LL, o.t - cf.delay);
+    const int fallen_obs = mi.fallen_waves_at(cf, t_obs);
+    const int fallen_now = mi.fallen_waves_at(cf, o.t);
+
     n_phantoms = 0;
     hidden_armed_threat = false;
+    recall_safe_in_w1 = false;
+    last_bridge_sim_steps = 0;
+    last_forward_sim_steps = 0;
+    const int sim_start = bg.sim_steps;
 
-    Game base_now(gi, o);
-    mi.bind_live_map(cf, base_now);
+    Game fallback_now(gi, o);
+    mi.bind_live_map(cf, fallback_now);
 
-    if (opp >= 0 && opp < gi.n && o.p[opp].alive) {
-      if (o.p[opp].vis) {
-        // Note: for o.t <= cf.delay, referee clamps t_obs = 0; only diff when t_obs advances!
-        if (last_vis_obs_t >= 0 && t_obs == last_vis_obs_t + 1) {
-          const i64 dvx = o.p[opp].x - last_vis_opp.x;
-          const i64 dvy = o.p[opp].y - last_vis_opp.y;
-          if (o.p[opp].st != S_DASH && o.p[opp].st != S_STUN &&
-              last_vis_opp.st != S_DASH && last_vis_opp.st != S_STUN) {
-            smooth_vx = (smooth_vx * 2 + dvx * 2) / 4;
-            smooth_vy = (smooth_vy * 2 + dvy * 2) / 4;
-          } else {
-            smooth_vx = o.p[opp].vx;
-            smooth_vy = o.p[opp].vy;
-          }
-          if (iabs(dvx) <= 5 && iabs(dvy) <= 5) ++stationary_streak;
-          else stationary_streak = 0;
-        } else if (last_vis_obs_t < 0 || t_obs > last_vis_obs_t + 1) {
-          smooth_vx = o.p[opp].vx;
-          smooth_vy = o.p[opp].vy;
-          stationary_streak = 0;
-        }
-        last_vis_t = o.t;
-        last_vis_obs_t = t_obs;
-        last_vis_opp = o.p[opp];
+    if (opp < 0 || opp >= gi.n || !o.p[opp].alive) {
+      for (int m = 0; m < W_COUNT; ++m) {
+        world_now[m] = fallback_now;
+        for (int h = 0; h <= FUTURE_H; ++h) future_traj[m][h] = OppFuturePoint{};
+      }
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // 1. Precompute enemy grounded-dart shortest path field (0-alloc, ~0.11us)
+    // ------------------------------------------------------------------------
+    has_opp_dart_dist = false;
+    if (sc.dart_clashed_now) {
+      int dgx = static_cast<int>(iclamp(cell_index(sc.drop_x), 0, mi.nx - 1));
+      int dgy = static_cast<int>(iclamp(cell_index(sc.drop_y), 0, mi.ny - 1));
+      if (mi.snap_to_walkable_cell(fallen_now, dgx, dgy, dgx, dgy)) {
+        mi.bfs_walk_dist(fallen_now, dgx, dgy, opp_dart_dist);
+        has_opp_dart_dist = true;
+      }
+    } else if (o.d[opp].st == D_GROUND || o.d[opp].st == D_RISE) {
+      int dgx = static_cast<int>(iclamp(cell_index(o.d[opp].x), 0, mi.nx - 1));
+      int dgy = static_cast<int>(iclamp(cell_index(o.d[opp].y), 0, mi.ny - 1));
+      if (mi.snap_to_walkable_cell(fallen_now, dgx, dgy, dgx, dgy)) {
+        mi.bfs_walk_dist(fallen_now, dgx, dgy, opp_dart_dist);
+        has_opp_dart_dist = true;
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Visible Observation Processing: Smoother, Online Calibration & Aim Profiler
+    // ------------------------------------------------------------------------
+    if (o.p[opp].vis) {
+      if (t_obs > last_calibrated_obs_t) {
+        calibrate_from_observation(o.p[opp], t_obs);
+        last_calibrated_obs_t = t_obs;
+      }
+      update_velocity_smoother(cf, o.p[opp], t_obs);
+      if (o.p[opp].st == S_THROW) {
+        update_aim_profiler(cf, mi, hist, o.p[opp], t_obs);
+      }
+      seed_grass_from_visible(mi, fallen_obs, o.p[opp], t_obs);
+      last_vis_t = o.t;
+      last_vis_obs_t = t_obs;
+      last_vis_opp = o.p[opp];
+    } else {
+      // Stealth observation (vis == 0): propagate 36x24 grass grid & extract <= 3 belief peaks
+      update_grass_belief(gi, mi, hist, sc, o, t_obs, fallen_obs);
+    }
+
+    // ------------------------------------------------------------------------
+    // 3.Genuine 8-World Delay Bridging (t_obs -> o.t) via independent Game::step
+    // ------------------------------------------------------------------------
+    const SelfFrame* sf_obs = hist.at(t_obs);
+    Game base_past(gi, o);
+    base_past.t = t_obs;
+    base_past.over = false;
+    if (sf_obs != nullptr) {
+      base_past.p[me] = sf_obs->me;
+      base_past.p[me].px = sf_obs->me.x;
+      base_past.p[me].py = sf_obs->me.y;
+      base_past.p[me].unknown = 0;
+      base_past.d[me] = sf_obs->md;
+    }
+    mi.bind_live_map(cf, base_past);
+
+    // Map hidden belief particles across the 8 worlds when vis == 0
+    for (int m = 0; m < W_COUNT; ++m) {
+      Game gm = base_past;
+      if (!o.p[opp].vis) {
+        inject_hidden_particle_for_world(cf, m, opp, o, gm);
+      } else {
+        gm.p[opp].unknown = 0;
+        gm.p[opp].vis = 1;
       }
 
-      // Minimal delay-bridge from t_obs = max(0, o.t - cf.delay) to o.t
-      const SelfFrame* sf0 = hist.at(t_obs);
-      if (sf0 != nullptr && t_obs < o.t) {
-        Game g_bridge(gi, o);
-        g_bridge.t = t_obs;
-        g_bridge.p[me] = sf0->me;
-        g_bridge.p[me].px = sf0->me.x;
-        g_bridge.p[me].py = sf0->me.y;
-        g_bridge.d[me] = sf0->md;
-        const Vec2 opp_mv = norm_move(smooth_vx, smooth_vy, UNIT);
+      if (t_obs < o.t && !gm.p[opp].unknown) {
         for (i64 s = t_obs; s < o.t; ++s) {
-          mi.bind_live_map(cf, g_bridge);
+          mi.bind_live_map(cf, gm);
           Action acts[MAXP]{};
           const SelfFrame* sfs = hist.at(s);
-          if (sfs != nullptr) acts[me] = sfs->sent;
-          acts[opp].mx = opp_mv.x;
-          acts[opp].my = opp_mv.y;
-          g_bridge.over = false;
-          g_bridge.step(acts);
+          if (sfs != nullptr) {
+            acts[me] = sfs->sent;
+          }
+          // Determine last my_throw_issue_t known up to step s
+          const i64 active_throw_t = (hist.last_my_throw_issue_t <= s)
+              ? hist.last_my_throw_issue_t
+              : -1000;
+          acts[opp] = opp_policy(m, gm, gi, mi, active_throw_t, /*allow_react=*/true);
+          gm.over = false;
+          gm.step(acts);
           bg.add_steps(1);
         }
-        g_bridge.p[me] = o.me();
-        g_bridge.p[me].px = o.me().x;
-        g_bridge.p[me].py = o.me().y;
-        g_bridge.d[me] = o.my_dart();
-        g_bridge.t = o.t;
-        g_bridge.over = false;
-        mi.bind_live_map(cf, g_bridge);
-        base_now = g_bridge;
-      } else if (last_vis_t >= 0) {
-        // Inject last known hidden position as fallback particle until full grass grid lands
-        base_now.p[opp] = last_vis_opp;
-        base_now.p[opp].unknown = 0;
-        base_now.p[opp].vis = 1;
-        if (base_now.d[opp].st == D_HAND) {
-          base_now.d[opp].x = last_vis_opp.x;
-          base_now.d[opp].y = last_vis_opp.y;
+      }
+
+      // Overwrite our own player & dart with exact real-time observation at step o.t
+      gm.p[me] = o.me();
+      gm.p[me].px = o.me().x;
+      gm.p[me].py = o.me().y;
+      gm.p[me].unknown = 0;
+      gm.d[me] = o.my_dart();
+      gm.t = o.t;
+      gm.over = false;
+      mi.bind_live_map(cf, gm);
+      world_now[m] = gm;
+    }
+    last_bridge_sim_steps = bg.sim_steps - sim_start;
+
+    // ------------------------------------------------------------------------
+    // 4. Survival-Consistent Pruning (1v1 Zero-Delay Non-Termination Invariant)
+    //    & M3 Side-Channel Real-Time State Fusion
+    // ------------------------------------------------------------------------
+    bool surv_mask[W_COUNT]{};
+    int first_surv = -1;
+    if (cf.mode == M_DUEL) {
+      // Since decide(o) was invoked at o.t in 1v1, opponent definitely did NOT die in [t_obs..o.t-1]!
+      for (int m = 0; m < W_COUNT; ++m) {
+        surv_mask[m] = (world_now[m].p[opp].alive != 0 && !world_now[m].p[opp].unknown);
+        if (surv_mask[m] && first_surv < 0) first_surv = m;
+      }
+      if (first_surv >= 0) {
+        int best_donor = first_surv;
+        double best_donor_w = -1.0;
+        const int obs_ctx = classify_opp_ctx(o.d[opp]);
+        for (int m = 0; m < W_PROB_N; ++m) {
+          if (surv_mask[m] && base_world_w[obs_ctx][m] > best_donor_w) {
+            best_donor_w = base_world_w[obs_ctx][m];
+            best_donor = m;
+          }
         }
-        if (o.d[opp].st == D_HAND &&
-            ilen(last_vis_opp.x - o.me().x, last_vis_opp.y - o.me().y) <= 7500) {
-          hidden_armed_threat = true;
+        for (int m = 0; m < W_COUNT; ++m) {
+          if (!surv_mask[m]) {
+            world_now[m].p[opp] = world_now[best_donor].p[opp];
+            world_now[m].d[opp] = world_now[best_donor].d[opp];
+          }
+        }
+      } else {
+        // Fallback if all 8 trajectories died: keep opponent alive at nearest safe standable cell
+        for (int m = 0; m < W_COUNT; ++m) {
+          Player& po = world_now[m].p[opp];
+          po.alive = 1;
+          po.st = S_FREE;
+          po.timer = 0;
+          po.unknown = 0;
+          po.vis = 1;
+          int sgx = static_cast<int>(iclamp(cell_index(po.x), 0, mi.nx - 1));
+          int sgy = static_cast<int>(iclamp(cell_index(po.y), 0, mi.ny - 1));
+          if (mi.snap_to_walkable_cell(fallen_now, sgx, sgy, sgx, sgy)) {
+            const CellSafety& cs = mi.cell_safe(fallen_now, sgx, sgy);
+            po.x = cs.anc_x;
+            po.y = cs.anc_y;
+            po.px = po.x;
+            po.py = po.y;
+          }
+          if (world_now[m].d[opp].st == D_GONE) {
+            world_now[m].d[opp].st = D_HAND;
+            world_now[m].d[opp].x = po.x;
+            world_now[m].d[opp].y = po.y;
+          }
         }
       }
-      // Apply M3 zero-delay side-channel overrides
+    } else {
+      for (int m = 0; m < W_COUNT; ++m) surv_mask[m] = true;
+    }
+
+    // Fuse M3 zero-delay side-channel overrides across all 8 worlds
+    for (int m = 0; m < W_COUNT; ++m) {
+      Player& po = world_now[m].p[opp];
+      Dart& do_d = world_now[m].d[opp];
       if (sc.pushed) {
-        base_now.p[opp].unknown = 0;
-        base_now.p[opp].vis = 1;
-        base_now.p[opp].x = sc.est_opp_x;
-        base_now.p[opp].y = sc.est_opp_y;
-        if (base_now.d[opp].st == D_HAND) {
-          base_now.d[opp].x = sc.est_opp_x;
-          base_now.d[opp].y = sc.est_opp_y;
+        po.unknown = 0;
+        po.vis = 1;
+        po.alive = 1;
+        po.x = sc.est_opp_x;
+        po.y = sc.est_opp_y;
+        po.px = po.x;
+        po.py = po.y;
+        if (do_d.st == D_HAND) {
+          do_d.x = po.x;
+          do_d.y = po.y;
         }
       }
       if (sc.dart_parried_now) {
-        base_now.p[opp].st = S_SLASHED;
-        base_now.p[opp].timer = cf.slash_post;
-        base_now.d[opp].st = D_HAND;
-      } else if (sc.dart_clashed_now && dart_flying(base_now.d[opp].st)) {
-        base_now.d[opp].st = D_GROUND;
-        base_now.d[opp].x = sc.drop_x;
-        base_now.d[opp].y = sc.drop_y;
-        base_now.d[opp].vx = base_now.d[opp].vy = 0;
-        base_now.d[opp].left = base_now.d[opp].age = 0;
+        po.unknown = 0;
+        po.vis = 1;
+        po.alive = 1;
+        po.st = S_SLASHED;
+        po.timer = cf.slash_post;
+        po.vx = rdiv(po.vx, 2);
+        po.vy = rdiv(po.vy, 2);
+        do_d.st = D_HAND;
+        do_d.x = po.x;
+        do_d.y = po.y;
+      } else if (sc.dart_clashed_now && (dart_flying(do_d.st) || do_d.st == D_HAND)) {
+        do_d.st = D_GROUND;
+        do_d.x = sc.drop_x;
+        do_d.y = sc.drop_y;
+        do_d.vx = 0;
+        do_d.vy = 0;
+        do_d.left = 0;
+        do_d.age = 0;
       }
     }
 
-    for (int m = 0; m < W_TOTAL; ++m) world_now[m] = base_now;
+    // Update current context, effective world weights & dynamic w_aggro
+    cur_ctx = classify_opp_ctx(world_now[W_INERTIA].d[opp]);
+    refresh_effective_weights(cf, mi, o, opp, surv_mask, sc);
+
+    // Record 4-step bridged positions for online verification when o.t becomes t_obs in +delay ticks
+    if (o.p[opp].vis && t_obs < o.t) {
+      OppPredRecord& rec4 = pred4_ring[static_cast<size_t>(o.t & SelfHistory::MASK)];
+      rec4.valid = true;
+      rec4.target_t = o.t;
+      rec4.ctx = classify_opp_ctx(o.d[opp]);
+      rec4.top_world = top_w1;
+      for (int m = 0; m < W_PROB_N; ++m) {
+        rec4.px[m] = world_now[m].p[opp].x;
+        rec4.py[m] = world_now[m].p[opp].y;
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Genuine 8-World Forward Rollout (o.t -> o.t + FUTURE_H)
+    //    Produces exact opponent space-time trajectories for:
+    //      (a) 8-step (2*delay) multi-horizon online calibration,
+    //      (b) Stage B exact analytical aim-fan interception, and
+    //      (c) W1 13-step S_RECALL safety verification when unarmed.
+    // ------------------------------------------------------------------------
+    const int fwd_start = bg.sim_steps;
+    rollout_future_trajectories(gi, mi, o, opp, bg);
+    if (o.my_dart().st == D_GROUND && cf.recall != 0 && !bg.soft_stop()) {
+      recall_safe_in_w1 = simulate_w1_recall_safety(gi, mi, opp, bg);
+    }
+    last_forward_sim_steps = bg.sim_steps - fwd_start;
+
+    // Record 8-step predictions (o.t + cf.delay) for multi-horizon verification
+    const int h_delay = static_cast<int>(iclamp(cf.delay, 1, FUTURE_H));
+    if (o.p[opp].vis && cf.delay > 0) {
+      const i64 target8 = o.t + cf.delay;
+      OppPredRecord& rec8 = pred8_ring[static_cast<size_t>(target8 & SelfHistory::MASK)];
+      rec8.valid = true;
+      rec8.target_t = target8;
+      rec8.ctx = classify_opp_ctx(o.d[opp]);
+      rec8.top_world = top_w1;
+      for (int m = 0; m < W_PROB_N; ++m) {
+        rec8.px[m] = future_traj[m][h_delay].x;
+        rec8.py[m] = future_traj[m][h_delay].y;
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. Blind-Window PhantomRay Envelope Builder (tau in [t - delay .. t + 2])
+    // ------------------------------------------------------------------------
+    build_blind_window_phantoms(gi, mi, hist, sc, o, opp, t_obs);
   }
 
+  inline void step_update(const GameInfo& gi, const MapIntel& mi, const DirTables& dirs,
+      const SelfHistory& hist, const SideChannel& sc, const Obs& o,
+      BudgetGuard& bg) {
+    update_and_bridge(gi, mi, dirs, hist, sc, o, bg);
+  }
+
+  // Primary opponent single-step policy across W0..W7 with exact delayed reaction gating:
+  //   can_perceive_my_dart <=> allow_react && dart_flying(md.st) && (g.t >= my_throw_issue_t + cf.delay + 1)
   Action opp_policy(int world_id, const Game& g, const GameInfo& gi, const MapIntel& mi,
       i64 my_throw_issue_t, bool allow_react) const {
-    // [PLACEHOLDER STUB]: Minimal inertial policy; Sol to expand to full 8-world + delayed parry/evade
-    (void)world_id; (void)mi; (void)my_throw_issue_t; (void)allow_react;
-    Action a{};
-    const int opp = 1 - gi.seat;
-    if (opp >= 0 && opp < gi.n && g.p[opp].alive && !g.p[opp].unknown) {
-      const Vec2 mv = norm_move(smooth_vx, smooth_vy, UNIT);
-      a.mx = mv.x;
-      a.my = mv.y;
+    return opp_policy_impl(world_id, g, gi.cfg, 1 - gi.seat, gi.seat, mi, my_throw_issue_t, allow_react);
+  }
+
+  // Exact U4 handoff signature overload (uses cached Config & my_throw_issue_t from update_and_bridge)
+  Action predict_opp_step(int world_id, const Game& g, int opp_seat, int my_seat,
+      const MapIntel& mi, bool allow_react_to_my_dart) const {
+    return opp_policy_impl(world_id, g, cached_cfg, opp_seat, my_seat, mi,
+        cached_my_throw_issue_t, allow_react_to_my_dart);
+  }
+
+private:
+  // Simulates whether starting S_SLASH at g.t safely parries md at g.t + (cf.slash_pre - 1) Phase 4
+  static bool can_safely_parry_my_dart(const Config& cf, const Map& m,
+      const Player& P, const Dart& md, const Player& M, Vec2& out_aim) {
+    if (!cf.block || P.st != S_FREE || !dart_flying(md.st)) return false;
+    const int pre_steps = static_cast<int>(imax(0LL, cf.slash_pre - 1));
+    Player p_sim = P;
+    Dart d_sim = md;
+    const i64 hit_r = cf.body_r + cf.dart_r;
+
+    for (int s = 0; s < pre_steps; ++s) {
+      const i64 p_px = p_sim.x;
+      const i64 p_py = p_sim.y;
+      i64 dvx = -p_sim.vx;
+      i64 dvy = -p_sim.vy;
+      cap_len(dvx, dvy, cf.acc);
+      i64 vx = p_sim.vx + dvx;
+      i64 vy = p_sim.vy + dvy;
+      move_body(m, cf.body_r, p_sim.x, p_sim.y, vx, vy);
+      p_sim.vx = vx;
+      p_sim.vy = vy;
+
+      if (!dart_flying(d_sim.st)) return false;
+      const bool is_call = (d_sim.st == D_CALL);
+      const i64 spd = dart_step_len(cf, d_sim);
+      const i64 x0 = d_sim.x;
+      const i64 y0 = d_sim.y;
+      i64 x1 = x0;
+      i64 y1 = y0;
+      ++d_sim.age;
+      if (d_sim.st == D_OUT) {
+        const i64 m1 = imin(spd, d_sim.left);
+        x1 = x0 + rdiv(d_sim.vx * m1, UNIT);
+        y1 = y0 + rdiv(d_sim.vy * m1, UNIT);
+        d_sim.left -= m1;
+      } else if (spd > 0) {
+        const i64 gx = M.x - x0;
+        const i64 gy = M.y - y0;
+        const i64 gl = ilen(gx, gy);
+        if (gl <= spd) return false; // Caught by owner before parry fires
+        x1 = x0 + rdiv(gx * spd, gl);
+        y1 = y0 + rdiv(gy * spd, gl);
+      }
+      i64 hx = 0;
+      i64 hy = 0;
+      if (!(is_call && cf.recall_wall) && seg_wall(m, x0, y0, x1, y1, hx, hy)) {
+        return false; // Hits wall on its own before parry fires
+      }
+      // Fatal check: if dart hits P during S_SLASH windup, parrying is suicide!
+      if (seg_near_origin(x0 - p_px, y0 - p_py, x1 - p_sim.x, y1 - p_sim.y, hit_r)) {
+        return false;
+      }
+      d_sim.x = x1;
+      d_sim.y = y1;
+      if (d_sim.st == D_OUT && d_sim.left <= 0) {
+        d_sim.st = D_BACK;
+        d_sim.left = 0;
+        d_sim.age = 0;
+        d_sim.vx = 0;
+        d_sim.vy = 0;
+      }
     }
+
+    const i64 dx = d_sim.x - p_sim.x;
+    const i64 dy = d_sim.y - p_sim.y;
+    const i64 dist = ilen(dx, dy);
+    if (dist > cf.slash_reach || wall_between(m, p_sim.x, p_sim.y, d_sim.x, d_sim.y)) {
+      return false;
+    }
+    out_aim = (dist > 0) ? norm_move(dx, dy, UNIT) : Vec2{Game::icos_face(p_sim.face), Game::isin_face(p_sim.face)};
+    return true;
+  }
+
+  // Checks if flying dart md passes dangerously close to P within the next 4 ticks
+  static bool dart_threatens_player(const Config& cf, const Map& m,
+      const Dart& md, const Player& owner, const Player& P, Vec2& out_dart_dir) {
+    if (!dart_flying(md.st)) return false;
+    Dart d_sim = md;
+    if (d_sim.st == D_OUT) {
+      out_dart_dir = norm_move(d_sim.vx, d_sim.vy, UNIT);
+    } else {
+      out_dart_dir = norm_move(owner.x - d_sim.x, owner.y - d_sim.y, UNIT);
+    }
+    const i64 danger_r = cf.body_r + cf.dart_r + 2 * cf.run_v;
+    for (int s = 0; s < 4; ++s) {
+      if (!dart_flying(d_sim.st)) break;
+      const bool is_call = (d_sim.st == D_CALL);
+      const i64 spd = dart_step_len(cf, d_sim);
+      const i64 x0 = d_sim.x;
+      const i64 y0 = d_sim.y;
+      i64 x1 = x0;
+      i64 y1 = y0;
+      ++d_sim.age;
+      if (d_sim.st == D_OUT) {
+        const i64 m1 = imin(spd, d_sim.left);
+        x1 = x0 + rdiv(d_sim.vx * m1, UNIT);
+        y1 = y0 + rdiv(d_sim.vy * m1, UNIT);
+        d_sim.left -= m1;
+      } else if (spd > 0) {
+        const i64 gx = owner.x - x0;
+        const i64 gy = owner.y - y0;
+        const i64 gl = ilen(gx, gy);
+        if (gl <= spd) {
+          x1 = owner.x;
+          y1 = owner.y;
+        } else {
+          x1 = x0 + rdiv(gx * spd, gl);
+          y1 = y0 + rdiv(gy * spd, gl);
+        }
+      }
+      i64 hx = 0;
+      i64 hy = 0;
+      const bool hit_w = !(is_call && cf.recall_wall) && seg_wall(m, x0, y0, x1, y1, hx, hy);
+      if (hit_w) {
+        x1 = hx;
+        y1 = hy;
+      }
+      if (seg_near_origin(x0 - P.x, y0 - P.y, x1 - P.x, y1 - P.y, danger_r)) {
+        return true;
+      }
+      if (hit_w) break;
+      d_sim.x = x1;
+      d_sim.y = y1;
+      if (d_sim.st == D_OUT && d_sim.left <= 0) {
+        d_sim.st = D_BACK;
+        d_sim.left = 0;
+        d_sim.age = 0;
+      }
+    }
+    return false;
+  }
+
+  static bool two_step_walk_pit_safe(const Config& cf, const Map& m, i64 t,
+      const Player& P, Vec2 mv, i64& out_end_x, i64& out_end_y) {
+    i64 x = P.x;
+    i64 y = P.y;
+    i64 vx = P.vx;
+    i64 vy = P.vy;
+    for (int s = 0; s < 2; ++s) {
+      i64 tvx = 0;
+      i64 tvy = 0;
+      if (mv.x != 0 || mv.y != 0) {
+        const i64 L = ilen(mv.x, mv.y);
+        const i64 sp = rdiv(cf.run_v * imin(L, UNIT), UNIT);
+        scale_to(mv.x, mv.y, sp, tvx, tvy);
+      }
+      i64 dvx = tvx - vx;
+      i64 dvy = tvy - vy;
+      cap_len(dvx, dvy, cf.acc);
+      vx += dvx;
+      vy += dvy;
+      move_body(m, cf.body_r, x, y, vx, vy);
+      if (cell_of_point(cf, m, x, y, t + s) == C_PIT) return false;
+    }
+    out_end_x = x;
+    out_end_y = y;
+    return true;
+  }
+
+  static bool dash_landing_pit_safe(const Config& cf, const Map& m, i64 t,
+      const Player& P, Vec2 ddir) {
+    i64 x = P.x;
+    i64 y = P.y;
+    i64 vx = P.vx;
+    i64 vy = P.vy;
+    // Windup steps: decelerate and check pit
+    for (i64 s = 0; s < cf.dash_pre; ++s) {
+      i64 dvx = -vx;
+      i64 dvy = -vy;
+      cap_len(dvx, dvy, cf.acc);
+      vx += dvx;
+      vy += dvy;
+      move_body(m, cf.body_r, x, y, vx, vy);
+      if (cell_of_point(cf, m, x, y, t + s) == C_PIT) return false;
+    }
+    // Dash travel steps: pit only checked on final dash_t step
+    for (i64 s = 0; s < cf.dash_t; ++s) {
+      i64 dvx = rdiv(ddir.x * cf.dash_v, UNIT);
+      i64 dvy = rdiv(ddir.y * cf.dash_v, UNIT);
+      move_body(m, cf.body_r, x, y, dvx, dvy);
+    }
+    const i64 land_t = t + cf.dash_pre + cf.dash_t - 1;
+    if (cell_of_point(cf, m, x, y, land_t) == C_PIT) return false;
+    return MapIntel::compute_pit_clearance(m, x, y) >= imax(180LL, cf.body_r / 2);
+  }
+
+  static Vec2 best_perpendicular_evade(const Config& cf, const Map& m, i64 t,
+      const Player& P, const Dart& md, Vec2 dart_dir) {
+    if (dart_dir.x == 0 && dart_dir.y == 0) dart_dir = Vec2{UNIT, 0};
+    const Vec2 n1{-dart_dir.y, dart_dir.x};
+    const Vec2 n2{dart_dir.y, -dart_dir.x};
+    const Vec2 cands[4] = {
+        n1,
+        n2,
+        norm_move(n1.x + dart_dir.x / 2, n1.y + dart_dir.y / 2, UNIT),
+        norm_move(n2.x + dart_dir.x / 2, n2.y + dart_dir.y / 2, UNIT),
+    };
+    const i64 seg_bx = md.x + dart_dir.x * 4;
+    const i64 seg_by = md.y + dart_dir.y * 4;
+    Vec2 best = n1;
+    i64 best_score = -(1LL << 60);
+    for (int i = 0; i < 4; ++i) {
+      i64 ex = P.x;
+      i64 ey = P.y;
+      if (!two_step_walk_pit_safe(cf, m, t, P, cands[i], ex, ey)) continue;
+      const i64 d2 = point_seg_dist2(ex, ey, md.x, md.y, seg_bx, seg_by);
+      const int clr = MapIntel::compute_pit_clearance(m, ex, ey);
+      const i64 sc = d2 + static_cast<i64>(imin(clr, 800)) * 250LL;
+      if (sc > best_score) {
+        best_score = sc;
+        best = cands[i];
+      }
+    }
+    return best;
+  }
+
+  static Vec2 steer_avoid_pit(const Config& cf, const Map& m, i64 t, const Player& P, Vec2 mv) {
+    i64 ex = P.x;
+    i64 ey = P.y;
+    if (two_step_walk_pit_safe(cf, m, t, P, mv, ex, ey)) return mv;
+    const i64 base_ang = (mv.x != 0 || mv.y != 0) ? iatan2(mv.y, mv.x) : P.face;
+    static constexpr i64 kOffsets[7] = {4500, -4500, 9000, -9000, 13500, -13500, 18000};
+    for (int i = 0; i < 7; ++i) {
+      const i64 ang = base_ang + kOffsets[i];
+      const Vec2 alt = norm_move(Game::icos_face(ang), Game::isin_face(ang), UNIT);
+      if (two_step_walk_pit_safe(cf, m, t, P, alt, ex, ey)) return alt;
+    }
+    Vec2 stop{0, 0};
+    if (two_step_walk_pit_safe(cf, m, t, P, stop, ex, ey)) return stop;
+    return mv;
+  }
+
+  Vec2 follow_bfs_gradient(const MapIntel& mi, int fallen, i64 px, i64 py,
+      const int* field, i64 fallback_tx, i64 fallback_ty) const {
+    const int gx = static_cast<int>(iclamp(cell_index(px), 0, mi.nx - 1));
+    const int gy = static_cast<int>(iclamp(cell_index(py), 0, mi.ny - 1));
+    int best_cost = -1;
+    Vec2 best_mv{0, 0};
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        if (dx == 0 && dy == 0) continue;
+        const int nx_c = gx + dx;
+        const int ny_c = gy + dy;
+        if (nx_c < 0 || ny_c < 0 || nx_c >= mi.nx || ny_c >= mi.ny) continue;
+        const int nid = ny_c * mi.nx + nx_c;
+        const int dv = field[nid];
+        if (dv < 0) continue;
+        if (dx != 0 && dy != 0) {
+          if (!mi.cell_safe(fallen, nx_c, gy).walkable ||
+              !mi.cell_safe(fallen, gx, ny_c).walkable) continue;
+        }
+        const int cost = dv + ((dx != 0 && dy != 0) ? 14 : 10);
+        if (best_cost < 0 || cost < best_cost) {
+          best_cost = cost;
+          const CellSafety& ns = mi.cell_safe(fallen, nx_c, ny_c);
+          best_mv = norm_move(ns.anc_x - px, ns.anc_y - py, UNIT);
+        }
+      }
+    }
+    if (best_cost >= 0) return best_mv;
+    return norm_move(fallback_tx - px, fallback_ty - py, UNIT);
+  }
+
+  Action opp_policy_impl(int world_id, const Game& g, const Config& cf,
+      int opp, int me, const MapIntel& mi,
+      i64 my_throw_issue_t, bool allow_react) const {
+    Action a{};
+    if (opp < 0 || opp >= g.n || me < 0 || me >= g.n) return a;
+    const Player& P = g.p[opp];
+    const Player& M = g.p[me];
+    const Dart& od = g.d[opp];
+    const Dart& md = g.d[me];
+    if (!P.alive || P.unknown) return a;
+
+    const int fallen = mi.fallen_waves_at(cf, g.t);
+    const Map& lm = g.live ? *g.live : *mi.wave_maps[static_cast<size_t>(fallen)];
+
+    // 1. Mid-dash melee cancel (W_AGGRO adversarial dash-slash / dash-kick threat)
+    if (P.st == S_DASH) {
+      if (world_id == W_AGGRO && cf.dash_slash && g.dash_moving(P) && M.alive && !M.unknown) {
+        const i64 d = ilen(M.x - P.x, M.y - P.y);
+        const bool is_slash = (od.st == D_HAND);
+        const bool kick_immune = (M.st == S_STUN || (M.st == S_FREE && M.timer > 0));
+        const i64 reach = is_slash ? cf.slash_reach : cf.kick_reach;
+        if ((is_slash || !kick_immune) && d <= reach + cf.run_v && !wall_between(lm, P.x, P.y, M.x, M.y)) {
+          a.act = A_MELEE;
+          a.ax = M.x - P.x;
+          a.ay = M.y - P.y;
+        }
+      }
+      return a;
+    }
+    if (P.st == S_RECALL) {
+      // Interrupt recall only if an incoming visible dart is about to hit P
+      const bool can_see_dart = allow_react && dart_flying(md.st) && (g.t >= my_throw_issue_t + cf.delay + 1);
+      Vec2 ddir{};
+      if (can_see_dart && dart_threatens_player(cf, lm, md, M, P, ddir)) {
+        const Vec2 ev = best_perpendicular_evade(cf, lm, g.t, P, md, ddir);
+        a.mx = ev.x;
+        a.my = ev.y;
+      }
+      return a;
+    }
+
+    // 2. Exact Delayed Reaction Gate to our flying dart:
+    //    Opponent can ONLY react once g.t >= my_throw_issue_t + cf.delay + 1!
+    const bool can_perceive_my_dart =
+        allow_react && dart_flying(md.st) && (g.t >= my_throw_issue_t + cf.delay + 1);
+    if (can_perceive_my_dart) {
+      Vec2 dart_dir{};
+      const bool threatens = dart_threatens_player(cf, lm, md, M, P, dart_dir);
+      if (P.st == S_FREE && od.st == D_HAND && cf.block && world_id != W_BRAKE) {
+        Vec2 parry_aim{};
+        if ((threatens || world_id == W_AGGRO) &&
+            can_safely_parry_my_dart(cf, lm, P, md, M, parry_aim)) {
+          if (world_id == W_AGGRO || world_id == W_INERTIA ||
+              world_id == W_APPROACH || world_id == W_KITE) {
+            a.act = A_MELEE;
+            a.ax = parry_aim.x;
+            a.ay = parry_aim.y;
+            return a;
+          }
+        }
+      }
+      if (threatens) {
+        const Vec2 ev = best_perpendicular_evade(cf, lm, g.t, P, md, dart_dir);
+        a.mx = ev.x;
+        a.my = ev.y;
+        if (world_id == W_AGGRO && P.st == S_FREE && P.cd == 0 &&
+            dash_landing_pit_safe(cf, lm, g.t, P, ev)) {
+          a.act = A_DASH;
+          a.ax = ev.x;
+          a.ay = ev.y;
+        }
+        return a;
+      }
+    }
+
+    // 3. W_AGGRO active burst rush (close slash / non-immune kick / gap-closing dash)
+    if (world_id == W_AGGRO && P.st == S_FREE && M.alive && !M.unknown) {
+      const i64 dist = ilen(M.x - P.x, M.y - P.y);
+      const bool is_slash = (od.st == D_HAND);
+      const bool kick_immune = (M.st == S_STUN || (M.st == S_FREE && M.timer > 0));
+      const i64 reach = is_slash ? cf.slash_reach : cf.kick_reach;
+      if ((is_slash || !kick_immune) && dist <= reach + cf.run_v / 2 &&
+          !wall_between(lm, P.x, P.y, M.x, M.y)) {
+        a.act = A_MELEE;
+        a.ax = M.x - P.x;
+        a.ay = M.y - P.y;
+        const Vec2 chase = steer_avoid_pit(cf, lm, g.t, P, norm_move(M.x - P.x, M.y - P.y, UNIT));
+        a.mx = chase.x;
+        a.my = chase.y;
+        return a;
+      }
+      const i64 max_rush_dist = cf.dash_v * cf.dash_t + reach;
+      if (P.cd == 0 && dist > reach && dist <= max_rush_dist && (is_slash || !kick_immune)) {
+        const Vec2 ddir = norm_move(M.x - P.x, M.y - P.y, UNIT);
+        if (dash_landing_pit_safe(cf, lm, g.t, P, ddir)) {
+          a.act = A_DASH;
+          a.ax = ddir.x;
+          a.ay = ddir.y;
+          a.mx = ddir.x;
+          a.my = ddir.y;
+          return a;
+        }
+      }
+    }
+
+    // 4. World-specific movement intent across W0..W7
+    Vec2 mv{0, 0};
+    const int pgx = static_cast<int>(iclamp(cell_index(P.x), 0, mi.nx - 1));
+    const int pgy = static_cast<int>(iclamp(cell_index(P.y), 0, mi.ny - 1));
+    const int pcid = pgy * mi.nx + pgx;
+
+    switch (world_id) {
+    case W_INERTIA: {
+      if (ilen(smooth_vx, smooth_vy) > 8) {
+        mv = norm_move(smooth_vx, smooth_vy, UNIT);
+      } else if (ilen(P.vx, P.vy) > 12) {
+        mv = norm_move(P.vx, P.vy, UNIT);
+      } else if (last_move_dir.x != 0 || last_move_dir.y != 0) {
+        mv = last_move_dir;
+      } else {
+        mv = Vec2{Game::icos_face(P.face), Game::isin_face(P.face)};
+      }
+      break;
+    }
+    case W_APPROACH:
+    case W_AGGRO: {
+      if (od.st == D_GROUND) {
+        if (has_opp_dart_dist) {
+          mv = follow_bfs_gradient(mi, fallen, P.x, P.y, opp_dart_dist, od.x, od.y);
+          // Cross-pit dash to recover grounded dart if walking path is severed
+          if (P.st == S_FREE && P.cd == 0 && opp_dart_dist[pcid] < 0) {
+            for (const auto& de : mi.dash_adj[pcid]) {
+              if (fallen <= de.valid_until_wave && opp_dart_dist[de.to_cell] >= 0) {
+                a.act = A_DASH;
+                a.ax = de.ax;
+                a.ay = de.ay;
+                return a;
+              }
+            }
+          }
+        } else {
+          mv = norm_move(od.x - P.x, od.y - P.y, UNIT);
+        }
+      } else if (od.st == D_BACK || od.st == D_CALL) {
+        mv = norm_move(od.x - P.x, od.y - P.y, UNIT);
+      } else if (M.alive && !M.unknown) {
+        bool forbid_dash = false;
+        if (!mi.query_bridge_control(fallen, P.x, P.y, P.vx, P.vy, M.x, M.y, mv, forbid_dash)) {
+          mv = norm_move(M.x - P.x, M.y - P.y, UNIT);
+        }
+      }
+      break;
+    }
+    case W_KITE: {
+      if (M.alive && !M.unknown) {
+        const Vec2 away = norm_move(P.x - M.x, P.y - M.y, UNIT);
+        const Vec2 to_mid = norm_move(mi.perm_cx - P.x, mi.perm_cy - P.y, UNIT);
+        mv = norm_move(away.x * 3 + to_mid.x, away.y * 3 + to_mid.y, UNIT);
+      }
+      break;
+    }
+    case W_STRAFE_L:
+    case W_STRAFE_R: {
+      if (M.alive && !M.unknown) {
+        const i64 ang_to_me = iatan2(M.y - P.y, M.x - P.x);
+        const i64 offset = (world_id == W_STRAFE_L) ? 7500 : -7500; // +/-75 deg
+        const i64 ang = ang_to_me + offset;
+        mv = norm_move(Game::icos_face(ang), Game::isin_face(ang), UNIT);
+      }
+      break;
+    }
+    case W_BRAKE: {
+      mv = Vec2{0, 0};
+      break;
+    }
+    case W_SAFE: {
+      if (!mi.is_final_safe[pcid]) {
+        const int* dw = &mi.dist_perm_walk[static_cast<size_t>(fallen) * mi.ncells];
+        mv = follow_bfs_gradient(mi, fallen, P.x, P.y, dw, mi.perm_cx, mi.perm_cy);
+        if (P.st == S_FREE && P.cd == 0 && dw[pcid] < 0) {
+          const int* dh = &mi.dist_perm_hybrid[static_cast<size_t>(fallen) * mi.ncells];
+          int best_h = 1 << 29;
+          for (const auto& de : mi.dash_adj[pcid]) {
+            if (fallen <= de.valid_until_wave && dh[de.to_cell] >= 0 && dh[de.to_cell] < best_h) {
+              best_h = dh[de.to_cell];
+              a.act = A_DASH;
+              a.ax = de.ax;
+              a.ay = de.ay;
+            }
+          }
+          if (a.act == A_DASH) return a;
+        }
+      } else {
+        mv = norm_move(mi.perm_cx - P.x, mi.perm_cy - P.y, UNIT);
+      }
+      break;
+    }
+    default:
+      break;
+    }
+
+    if (mv.x != 0 || mv.y != 0) {
+      mv = steer_avoid_pit(cf, lm, g.t, P, mv);
+    }
+    a.mx = mv.x;
+    a.my = mv.y;
     return a;
+  }
+
+  void update_velocity_smoother(const Config& cf, const Player& cur_opp, i64 t_obs) {
+    (void)cf;
+    // Only advance smoother when t_obs genuinely increments (avoids t <= delay clamp duplicates)
+    if (last_vis_obs_t >= 0 && t_obs == last_vis_obs_t + 1) {
+      const i64 dvx = cur_opp.x - last_vis_opp.x;
+      const i64 dvy = cur_opp.y - last_vis_opp.y;
+      const bool impulse_state = (cur_opp.st == S_DASH || cur_opp.st == S_STUN ||
+                                  last_vis_opp.st == S_DASH || last_vis_opp.st == S_STUN);
+      if (impulse_state) {
+        disp_count = 0;
+        disp_head = 0;
+        smooth_vx = cur_opp.vx;
+        smooth_vy = cur_opp.vy;
+      } else {
+        disp_vx_ring[disp_head] = dvx;
+        disp_vy_ring[disp_head] = dvy;
+        disp_head = (disp_head + 1) & 3;
+        if (disp_count < 4) ++disp_count;
+        i64 sx = 0;
+        i64 sy = 0;
+        for (int i = 0; i < disp_count; ++i) {
+          sx += disp_vx_ring[i];
+          sy += disp_vy_ring[i];
+        }
+        smooth_vx = rdiv(sx, imax(1, disp_count));
+        smooth_vy = rdiv(sy, imax(1, disp_count));
+      }
+      if (ilen(smooth_vx, smooth_vy) > 15) {
+        last_move_dir = norm_move(smooth_vx, smooth_vy, UNIT);
+      }
+      if (iabs(dvx) <= 5 && iabs(dvy) <= 5) {
+        ++stationary_streak;
+      } else {
+        stationary_streak = 0;
+      }
+    } else if (last_vis_obs_t < 0 || t_obs > last_vis_obs_t + 1) {
+      disp_count = 0;
+      disp_head = 0;
+      smooth_vx = cur_opp.vx;
+      smooth_vy = cur_opp.vy;
+      if (ilen(smooth_vx, smooth_vy) > 15) {
+        last_move_dir = norm_move(smooth_vx, smooth_vy, UNIT);
+      }
+      stationary_streak = 0;
+    }
+  }
+
+  void apply_record_calibration(const OppPredRecord& rec, const Player& true_opp,
+      double eta, double err_scale_mm, i64 min_spread_mm) {
+    if (!rec.valid || rec.ctx < 0 || rec.ctx >= CTX_COUNT) return;
+    i64 err[W_PROB_N]{};
+    i64 e_min = 1LL << 50;
+    i64 e_max = 0;
+    for (int m = 0; m < W_PROB_N; ++m) {
+      err[m] = ilen(rec.px[m] - true_opp.x, rec.py[m] - true_opp.y);
+      e_min = imin(e_min, err[m]);
+      e_max = imax(e_max, err[m]);
+    }
+    // Skip locked frames where all 7 worlds produced nearly identical positions
+    if (e_max - e_min < min_spread_mm) return;
+
+    double lik[W_PROB_N]{};
+    double lsum = 0.0;
+    for (int m = 0; m < W_PROB_N; ++m) {
+      lik[m] = std::exp(-static_cast<double>(err[m]) / err_scale_mm);
+      lsum += lik[m];
+    }
+    if (lsum <= 1e-12) return;
+
+    double wsum = 0.0;
+    for (int m = 0; m < W_PROB_N; ++m) {
+      const double norm_l = lik[m] / lsum;
+      learned_w[rec.ctx][m] = (1.0 - eta) * learned_w[rec.ctx][m] + eta * norm_l;
+      wsum += learned_w[rec.ctx][m];
+    }
+    if (wsum > 1e-12) {
+      for (int m = 0; m < W_PROB_N; ++m) {
+        learned_w[rec.ctx][m] /= wsum;
+        base_world_w[rec.ctx][m] =
+            (1.0 - kPriorFloor) * learned_w[rec.ctx][m] + kPriorFloor * prior_w[rec.ctx][m];
+      }
+    }
+
+    // Update opponent predictability EMA in [0.0, 1.0]
+    double weighted_err = 0.0;
+    double max_w = 0.0;
+    for (int m = 0; m < W_PROB_N; ++m) {
+      weighted_err += base_world_w[rec.ctx][m] * static_cast<double>(err[m]);
+      if (base_world_w[rec.ctx][m] > max_w) max_w = base_world_w[rec.ctx][m];
+    }
+    const double instant_pred =
+        fclamp(0.65 * std::exp(-weighted_err / err_scale_mm) + 0.35 * max_w, 0.05, 0.98);
+    predictability = 0.82 * predictability + 0.18 * instant_pred;
+  }
+
+  void calibrate_from_observation(const Player& true_opp, i64 t_obs) {
+    const OppPredRecord& rec4 = pred4_ring[static_cast<size_t>(t_obs & SelfHistory::MASK)];
+    if (rec4.valid && rec4.target_t == t_obs) {
+      apply_record_calibration(rec4, true_opp, kEta4, 650.0, 20);
+    }
+    const OppPredRecord& rec8 = pred8_ring[static_cast<size_t>(t_obs & SelfHistory::MASK)];
+    if (rec8.valid && rec8.target_t == t_obs) {
+      apply_record_calibration(rec8, true_opp, kEta8, 950.0, 35);
+    }
+  }
+
+  // Profiles opponent's aim-lead preference {alpha = 0.0, 0.5, 1.0} when S_THROW is observed
+  void update_aim_profiler(const Config& cf, const MapIntel& mi, const SelfHistory& hist,
+      const Player& opp_obs, i64 t_obs) {
+    if (opp_obs.ax == 0 && opp_obs.ay == 0) return;
+    const i64 elapsed_windup = imax(1LL, cf.throw_pre - opp_obs.timer);
+    const i64 t_opp_issue = t_obs - elapsed_windup;
+    if (t_opp_issue <= last_profiled_throw_issue_t || t_opp_issue < 0) return;
+
+    const i64 t_seen = imax(0LL, t_opp_issue - cf.delay);
+    const SelfFrame* sf_seen = hist.at(t_seen);
+    if (sf_seen == nullptr || !sf_seen->me.alive) return;
+
+    // Ensure opponent could actually see us at t_seen (not stealthed in grass outside see_r)
+    const int f_seen = mi.fallen_waves_at(cf, t_seen);
+    const Map& m_seen = *mi.wave_maps[static_cast<size_t>(f_seen)];
+    const Player& me_seen = sf_seen->me;
+    const bool me_in_grass = (cell_of_point(cf, m_seen, me_seen.x, me_seen.y, t_seen) == C_GRASS);
+    const bool me_stealthed = me_in_grass && (me_seen.expose <= 0) &&
+        !dart_flying(sf_seen->md.st) && (sf_seen->md.st != D_RISE) &&
+        (ilen(me_seen.x - opp_obs.x, me_seen.y - opp_obs.y) > cf.see_r);
+    if (me_stealthed) return;
+
+    last_profiled_throw_issue_t = t_opp_issue;
+
+    const i64 dist = ilen(me_seen.x - opp_obs.x, me_seen.y - opp_obs.y);
+    const i64 avg_dart_spd = imax(cf.dart_vmin, cf.dart_v - 3 * cf.dart_dec);
+    const i64 fly_steps = iclamp(rdiv(dist, imax(1LL, avg_dart_spd)), 1LL, 12LL);
+    const i64 total_lead_steps = iclamp(cf.delay + (cf.throw_pre - 1) + fly_steps, 1LL, 15LL);
+
+    static constexpr int kAlphaPermil[3] = {0, 500, 1000};
+    i64 cand_ang[3]{};
+    for (int k = 0; k < 3; ++k) {
+      const i64 tx = me_seen.x + rdiv(me_seen.vx * total_lead_steps * kAlphaPermil[k], 1000);
+      const i64 ty = me_seen.y + rdiv(me_seen.vy * total_lead_steps * kAlphaPermil[k], 1000);
+      cand_ang[k] = iatan2(ty - opp_obs.y, tx - opp_obs.x);
+    }
+
+    // Only update when direct-aim and full-lead differ by >= 4 deg (400 centidegrees)
+    if (iabs(angle_diff_cdeg(cand_ang[0], cand_ang[2])) < 400) return;
+
+    const i64 actual_ang = iatan2(opp_obs.ay, opp_obs.ax);
+    double lik[3]{};
+    double lsum = 0.0;
+    for (int k = 0; k < 3; ++k) {
+      const double err_deg = static_cast<double>(iabs(angle_diff_cdeg(actual_ang, cand_ang[k]))) / 100.0;
+      lik[k] = std::exp(-err_deg / 11.0);
+      lsum += lik[k];
+    }
+    if (lsum <= 1e-12) return;
+
+    static constexpr double kAimEta = 0.28;
+    double wsum = 0.0;
+    for (int k = 0; k < 3; ++k) {
+      aim_lead_weights[k] = (1.0 - kAimEta) * aim_lead_weights[k] + kAimEta * (lik[k] / lsum);
+      aim_lead_weights[k] = fclamp(aim_lead_weights[k], 0.08, 0.84);
+      wsum += aim_lead_weights[k];
+    }
+    for (int k = 0; k < 3; ++k) aim_lead_weights[k] /= wsum;
+  }
+
+  void seed_grass_from_visible(const MapIntel& mi, int fallen_obs, const Player& opp_obs, i64 t_obs) {
+    (void)fallen_obs;
+    for (int i = 0; i < mi.ncells; ++i) grass_prob[i] = 0.0f;
+    const int gx = static_cast<int>(iclamp(cell_index(opp_obs.x), 0, mi.nx - 1));
+    const int gy = static_cast<int>(iclamp(cell_index(opp_obs.y), 0, mi.ny - 1));
+    grass_prob[gy * mi.nx + gx] = 1.0f;
+    last_grass_obs_t = t_obs;
+    n_hidden = 0;
+  }
+
+  // Propagates 36x24 grass stealth probability grid, applies exact negative-info culling,
+  // and extracts up to K=3 BeliefParticles strictly on live C_GRASS cells.
+  void update_grass_belief(const GameInfo& gi, const MapIntel& mi, const SelfHistory& hist,
+      const SideChannel& sc, const Obs& o, i64 t_obs, int fallen_obs) {
+    const Config& cf = gi.cfg;
+    const int opp = 1 - gi.seat;
+    const Map& wf = *mi.wave_maps[static_cast<size_t>(fallen_obs)];
+
+    // Contact-push zero-delay collapse if we physically bumped into stealthed opponent
+    if (sc.pushed) {
+      for (int i = 0; i < mi.ncells; ++i) grass_prob[i] = 0.0f;
+      const int pgx = static_cast<int>(iclamp(cell_index(sc.est_opp_x), 0, mi.nx - 1));
+      const int pgy = static_cast<int>(iclamp(cell_index(sc.est_opp_y), 0, mi.ny - 1));
+      for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          const int ax = pgx + dx;
+          const int ay = pgy + dy;
+          if (ax >= 0 && ay >= 0 && ax < mi.nx && ay < mi.ny && wf.at(ax, ay) == C_GRASS) {
+            grass_prob[ay * mi.nx + ax] = (dx == 0 && dy == 0) ? 0.60f : 0.05f;
+          }
+        }
+      }
+      last_grass_obs_t = t_obs;
+    }
+
+    // Seed initial probability if opponent spawned in grass and was never seen yet
+    float cur_mass = 0.0f;
+    for (int i = 0; i < mi.ncells; ++i) cur_mass += grass_prob[i];
+    if (cur_mass <= 1e-9f) {
+      if (last_vis_obs_t >= 0) {
+        const int gx = static_cast<int>(iclamp(cell_index(last_vis_opp.x), 0, mi.nx - 1));
+        const int gy = static_cast<int>(iclamp(cell_index(last_vis_opp.y), 0, mi.ny - 1));
+        grass_prob[gy * mi.nx + gx] = 1.0f;
+        last_grass_obs_t = last_vis_obs_t;
+      } else if (gi.spx[opp] >= 0 && gi.spy[opp] >= 0) {
+        const i64 jit = cf.spawn_jit + CELL;
+        for (int gy = 0; gy < mi.ny; ++gy) {
+          for (int gx = 0; gx < mi.nx; ++gx) {
+            if (wf.at(gx, gy) != C_GRASS) continue;
+            if (iabs(cell_center(gx) - gi.spx[opp]) <= jit &&
+                iabs(cell_center(gy) - gi.spy[opp]) <= jit) {
+              grass_prob[gy * mi.nx + gx] = 1.0f;
+            }
+          }
+        }
+        last_grass_obs_t = t_obs;
+      } else {
+        for (int i = 0; i < mi.ncells; ++i) {
+          if (wf.at(i % mi.nx, i / mi.nx) == C_GRASS) grass_prob[i] = 1.0f;
+        }
+        last_grass_obs_t = t_obs;
+      }
+    }
+
+    // Morphological dilation over C_GRASS for each newly advanced observation tick
+    const int steps_adv = (last_grass_obs_t >= 0 && t_obs > last_grass_obs_t)
+        ? static_cast<int>(imin(t_obs - last_grass_obs_t, cf.delay + 2))
+        : 0;
+    const int rad_cells = static_cast<int>(iclamp((cf.run_v + CELL - 1) / imax(1LL, CELL), 1LL, 2LL));
+
+    for (int step = 0; step < steps_adv; ++step) {
+      for (int i = 0; i < mi.ncells; ++i) grass_tmp[i] = 0.0f;
+      for (int gy = 0; gy < mi.ny; ++gy) {
+        for (int gx = 0; gx < mi.nx; ++gx) {
+          const float p = grass_prob[gy * mi.nx + gx];
+          if (p <= 1e-7f) continue;
+          for (int dy = -rad_cells; dy <= rad_cells; ++dy) {
+            for (int dx = -rad_cells; dx <= rad_cells; ++dx) {
+              const int nx_c = gx + dx;
+              const int ny_c = gy + dy;
+              if (nx_c < 0 || ny_c < 0 || nx_c >= mi.nx || ny_c >= mi.ny) continue;
+              if (wf.at(nx_c, ny_c) != C_GRASS) continue;
+              if (dx != 0 && dy != 0) {
+                if (wf.at(gx + (dx > 0 ? 1 : -1), gy) == C_WALL &&
+                    wf.at(gx, gy + (dy > 0 ? 1 : -1)) == C_WALL) continue;
+              }
+              const float w = (dx == 0 && dy == 0) ? 0.44f
+                  : ((dx == 0 || dy == 0) ? 0.10f : 0.04f);
+              const int nid = ny_c * mi.nx + nx_c;
+              const float blended = grass_tmp[nid] + p * w;
+              const float dilated = p * ((dx == 0 && dy == 0) ? 0.85f : 0.58f);
+              grass_tmp[nid] = (blended > dilated * 0.35f)
+                  ? (0.72f * blended + 0.28f * dilated)
+                  : dilated * 0.5f;
+            }
+          }
+          // Only if cf.expose <= 0 can an opponent dash into grass without revealing themselves!
+          if (cf.expose <= 0) {
+            for (const auto& de : mi.dash_adj[gy * mi.nx + gx]) {
+              if (fallen_obs <= de.valid_until_wave &&
+                  wf.at(de.to_cell % mi.nx, de.to_cell / mi.nx) == C_GRASS) {
+                grass_tmp[de.to_cell] += p * 0.03f;
+              }
+            }
+          }
+        }
+      }
+      for (int i = 0; i < mi.ncells; ++i) grass_prob[i] = grass_tmp[i];
+    }
+    last_grass_obs_t = t_obs;
+
+    // Exact Negative-Information Culling at t_obs:
+    //  1) Collapsed / non-grass cells -> 0
+    //  2) Cells within cf.see_r of our own historical position at t_obs -> strictly 0!
+    //  3) Cells well inside cf.pick_r of an unpicked grounded enemy dart -> 0!
+    const SelfFrame* sf_obs = hist.at(t_obs);
+    const i64 me_obs_x = (sf_obs != nullptr) ? sf_obs->me.x : o.me().x;
+    const i64 me_obs_y = (sf_obs != nullptr) ? sf_obs->me.y : o.me().y;
+    const i64 see_r2 = cf.see_r * cf.see_r;
+    const bool opp_dart_ground = (o.d[opp].st == D_GROUND);
+    const i64 strict_pick_r = imax(0LL, cf.pick_r - CELL / 2);
+    const i64 strict_pick_r2 = strict_pick_r * strict_pick_r;
+
+    double sum_p = 0.0;
+    for (int gy = 0; gy < mi.ny; ++gy) {
+      for (int gx = 0; gx < mi.nx; ++gx) {
+        const int id = gy * mi.nx + gx;
+        if (wf.at(gx, gy) != C_GRASS) {
+          grass_prob[id] = 0.0f;
+          continue;
+        }
+        const i64 cx = cell_center(gx);
+        const i64 cy = cell_center(gy);
+        const i64 dx = cx - me_obs_x;
+        const i64 dy = cy - me_obs_y;
+        if (dx * dx + dy * dy <= see_r2) {
+          grass_prob[id] = 0.0f;
+          continue;
+        }
+        if (opp_dart_ground && strict_pick_r > 0) {
+          const i64 ddx = cx - o.d[opp].x;
+          const i64 ddy = cy - o.d[opp].y;
+          if (ddx * ddx + ddy * ddy <= strict_pick_r2) {
+            grass_prob[id] = 0.0f;
+            continue;
+          }
+        }
+        sum_p += static_cast<double>(grass_prob[id]);
+      }
+    }
+
+    // Fallback uniform over valid unseen C_GRASS cells if prior support was completely culled
+    if (sum_p <= 1e-12) {
+      for (int gy = 0; gy < mi.ny; ++gy) {
+        for (int gx = 0; gx < mi.nx; ++gx) {
+          if (wf.at(gx, gy) != C_GRASS) continue;
+          const i64 dx = cell_center(gx) - me_obs_x;
+          const i64 dy = cell_center(gy) - me_obs_y;
+          if (dx * dx + dy * dy <= see_r2) continue;
+          grass_prob[gy * mi.nx + gx] = 1.0f;
+          sum_p += 1.0;
+        }
+      }
+    }
+    if (sum_p > 1e-12) {
+      const float inv_s = static_cast<float>(1.0 / sum_p);
+      for (int i = 0; i < mi.ncells; ++i) grass_prob[i] *= inv_s;
+    }
+
+    // Connected-component + greedy NMS peak clustering (extracts up to K = 3 C_GRASS particles)
+    extract_grass_particles(mi, wf);
+
+    // Flag hidden_armed_threat if enemy holds dart and any belief particle is within 7.5m (range + 300)
+    const i64 threat_dist = cf.range + cf.body_r;
+    if (o.d[opp].st == D_HAND) {
+      for (int k = 0; k < n_hidden; ++k) {
+        if (ilen(hidden_particles[k].x - o.me().x, hidden_particles[k].y - o.me().y) <= threat_dist) {
+          hidden_armed_threat = true;
+          break;
+        }
+      }
+    }
+  }
+
+  void extract_grass_particles(const MapIntel& mi, const Map& wf) {
+    n_hidden = 0;
+    for (int i = 0; i < mi.ncells; ++i) comp_mark[i] = -1;
+
+    struct CompPeak {
+      int best_id = -1;
+      float peak_p = 0.0f;
+      double mass = 0.0;
+    };
+    CompPeak comps[16]{};
+    int n_comps = 0;
+
+    for (int s = 0; s < mi.ncells; ++s) {
+      if (comp_mark[s] >= 0 || grass_prob[s] <= 1e-6f || wf.at(s % mi.nx, s / mi.nx) != C_GRASS) {
+        continue;
+      }
+      const int cid = (n_comps < 16) ? n_comps++ : 15;
+      int qh = 0;
+      int qt = 0;
+      bfs_queue[qt++] = s;
+      comp_mark[s] = cid;
+      while (qh < qt) {
+        const int u = bfs_queue[qh++];
+        const float pu = grass_prob[u];
+        comps[cid].mass += static_cast<double>(pu);
+        if (pu > comps[cid].peak_p) {
+          comps[cid].peak_p = pu;
+          comps[cid].best_id = u;
+        }
+        const int ux = u % mi.nx;
+        const int uy = u / mi.nx;
+        for (int dy = -1; dy <= 1; ++dy) {
+          for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            const int vx = ux + dx;
+            const int vy = uy + dy;
+            if (vx < 0 || vy < 0 || vx >= mi.nx || vy >= mi.ny) continue;
+            const int v = vy * mi.nx + vx;
+            if (comp_mark[v] >= 0 || grass_prob[v] <= 1e-6f || wf.at(vx, vy) != C_GRASS) continue;
+            comp_mark[v] = cid;
+            bfs_queue[qt++] = v;
+          }
+        }
+      }
+    }
+
+    // Sort connected components by total probability mass descending
+    for (int i = 0; i < n_comps; ++i) {
+      for (int j = i + 1; j < n_comps; ++j) {
+        if (comps[j].mass > comps[i].mass) std::swap(comps[i], comps[j]);
+      }
+    }
+
+    int chosen_ids[3] = {-1, -1, -1};
+    double chosen_w[3] = {0.0, 0.0, 0.0};
+    for (int i = 0; i < n_comps && n_hidden < 3; ++i) {
+      if (comps[i].best_id >= 0 && comps[i].mass >= 0.04) {
+        chosen_ids[n_hidden] = comps[i].best_id;
+        chosen_w[n_hidden] = comps[i].mass;
+        ++n_hidden;
+      }
+    }
+    if (n_hidden == 0 && n_comps > 0 && comps[0].best_id >= 0) {
+      chosen_ids[0] = comps[0].best_id;
+      chosen_w[0] = comps[0].mass;
+      n_hidden = 1;
+    }
+
+    // On maps with one giant grass sea (e.g. yinyang 138-cell left grass sea), split via NMS (>= 4 cells apart)
+    while (n_hidden > 0 && n_hidden < 3) {
+      int best_extra = -1;
+      float best_p = 0.0f;
+      for (int id = 0; id < mi.ncells; ++id) {
+        const float p = grass_prob[id];
+        if (p <= 1e-5f || wf.at(id % mi.nx, id / mi.nx) != C_GRASS) continue;
+        const int gx = id % mi.nx;
+        const int gy = id / mi.nx;
+        bool far_enough = true;
+        for (int k = 0; k < n_hidden; ++k) {
+          const int dx = gx - (chosen_ids[k] % mi.nx);
+          const int dy = gy - (chosen_ids[k] / mi.nx);
+          if (dx * dx + dy * dy < 16) { // < 4 cells (2.0m)
+            far_enough = false;
+            break;
+          }
+        }
+        if (far_enough && p > best_p) {
+          best_p = p;
+          best_extra = id;
+        }
+      }
+      if (best_extra < 0) break;
+      chosen_ids[n_hidden++] = best_extra;
+    }
+
+    if (n_hidden <= 0) return;
+
+    // Partition probability mass across chosen Voronoi peaks so weights sum strictly to 1.0
+    for (int k = 0; k < n_hidden; ++k) chosen_w[k] = 0.0;
+    double total_w = 0.0;
+    for (int id = 0; id < mi.ncells; ++id) {
+      const float p = grass_prob[id];
+      if (p <= 1e-7f) continue;
+      const int gx = id % mi.nx;
+      const int gy = id / mi.nx;
+      int nearest_k = 0;
+      int best_d2 = 1 << 29;
+      for (int k = 0; k < n_hidden; ++k) {
+        const int dx = gx - (chosen_ids[k] % mi.nx);
+        const int dy = gy - (chosen_ids[k] / mi.nx);
+        const int d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) {
+          best_d2 = d2;
+          nearest_k = k;
+        }
+      }
+      chosen_w[nearest_k] += static_cast<double>(p);
+      total_w += static_cast<double>(p);
+    }
+
+    // Sort particles by Voronoi mass descending
+    for (int i = 0; i < n_hidden; ++i) {
+      for (int j = i + 1; j < n_hidden; ++j) {
+        if (chosen_w[j] > chosen_w[i]) {
+          std::swap(chosen_w[i], chosen_w[j]);
+          std::swap(chosen_ids[i], chosen_ids[j]);
+        }
+      }
+    }
+
+    const double inv_tot = (total_w > 1e-12) ? (1.0 / total_w) : (1.0 / n_hidden);
+    for (int k = 0; k < n_hidden; ++k) {
+      const int gx = chosen_ids[k] % mi.nx;
+      const int gy = chosen_ids[k] / mi.nx;
+      hidden_particles[k].gx = gx;
+      hidden_particles[k].gy = gy;
+      hidden_particles[k].x = cell_center(gx);
+      hidden_particles[k].y = cell_center(gy);
+      hidden_particles[k].weight = (total_w > 1e-12) ? (chosen_w[k] * inv_tot) : inv_tot;
+    }
+  }
+
+  // Injects grass stealth belief particles into world_now[m] at t_obs so hidden opponent is actively simulated!
+  void inject_hidden_particle_for_world(const Config& cf, int world_id, int opp, const Obs& o, Game& gm) const {
+    (void)cf;
+    Player& po = gm.p[opp];
+    Dart& do_d = gm.d[opp];
+    if (n_hidden > 0) {
+      int p_idx = 0;
+      if (n_hidden >= 2 && (world_id == W_STRAFE_L || world_id == W_KITE)) p_idx = 1;
+      if (n_hidden >= 3 && (world_id == W_STRAFE_R || world_id == W_SAFE)) p_idx = 2;
+      po.alive = 1;
+      po.unknown = 0;
+      po.vis = 1;
+      po.st = S_FREE;
+      po.timer = 0;
+      po.x = hidden_particles[p_idx].x;
+      po.y = hidden_particles[p_idx].y;
+      po.px = po.x;
+      po.py = po.y;
+      po.vx = 0;
+      po.vy = 0;
+      po.face = iatan2(o.me().y - po.y, o.me().x - po.x);
+      do_d = o.d[opp];
+      if (do_d.st == D_HAND) {
+        do_d.x = po.x;
+        do_d.y = po.y;
+      }
+    } else if (last_vis_t >= 0) {
+      po = last_vis_opp;
+      po.unknown = 0;
+      po.vis = 1;
+      do_d = o.d[opp];
+      if (do_d.st == D_HAND) {
+        do_d.x = po.x;
+        do_d.y = po.y;
+      }
+    }
+  }
+
+  void refresh_effective_weights(const Config& cf, const MapIntel& mi, const Obs& o,
+      int opp, const bool* surv_mask, const SideChannel& sc) {
+    double w[W_PROB_N]{};
+    const Player& eo = world_now[W_INERTIA].p[opp];
+    const int egx = static_cast<int>(iclamp(cell_index(eo.x), 0, mi.nx - 1));
+    const int egy = static_cast<int>(iclamp(cell_index(eo.y), 0, mi.ny - 1));
+    const int ecid = egy * mi.nx + egx;
+    const bool opp_collapse_urgent =
+        (!eo.unknown && eo.alive) &&
+        (mi.t_dep_walk[ecid] < 0 || mi.t_dep_walk[ecid] - o.t < 50);
+
+    double wsum = 0.0;
+    for (int m = 0; m < W_PROB_N; ++m) {
+      w[m] = base_world_w[cur_ctx][m];
+      if (!surv_mask[m]) w[m] *= 0.05; // Falsified by 1v1 survival invariant
+      if (stationary_streak >= 6 && m == W_BRAKE) {
+        w[m] += 0.38 * imin(stationary_streak - 4, 6);
+      }
+      if (opp_collapse_urgent && m == W_SAFE) {
+        w[m] += 0.30;
+      }
+      wsum += w[m];
+    }
+    if (wsum <= 1e-12) {
+      for (int m = 0; m < W_PROB_N; ++m) world_w[cur_ctx][m] = prior_w[cur_ctx][m];
+    } else {
+      for (int m = 0; m < W_PROB_N; ++m) world_w[cur_ctx][m] = w[m] / wsum;
+    }
+
+    // Select top-2 probability worlds (W0..W6)
+    top_w1 = W_INERTIA;
+    top_w2 = W_APPROACH;
+    for (int m = 0; m < W_PROB_N; ++m) {
+      if (world_w[cur_ctx][m] > world_w[cur_ctx][top_w1]) top_w1 = m;
+    }
+    double second_best = -1.0;
+    for (int m = 0; m < W_PROB_N; ++m) {
+      if (m == top_w1) continue;
+      if (world_w[cur_ctx][m] > second_best) {
+        second_best = world_w[cur_ctx][m];
+        top_w2 = m;
+      }
+    }
+
+    // Independent adversarial W_AGGRO weight (baseline 0.35, elevated when enemy is in burst range)
+    w_aggro = 0.35;
+    if (sc.pushed) {
+      w_aggro = 0.48;
+    } else if (!eo.unknown && eo.alive && eo.cd == 0 &&
+               ilen(eo.x - o.me().x, eo.y - o.me().y) <= cf.dash_v * cf.dash_t + cf.slash_reach) {
+      w_aggro = 0.42;
+    }
+  }
+
+  // Genuinely rolls all 8 worlds forward FUTURE_H = 16 steps via Game::step
+  void rollout_future_trajectories(const GameInfo& gi, const MapIntel& mi,
+      const Obs& o, int opp, BudgetGuard& bg) {
+    const Config& cf = gi.cfg;
+    const int me = gi.seat;
+    const Vec2 my_cont = norm_move(o.me().vx, o.me().vy, UNIT);
+
+    for (int m = 0; m < W_COUNT; ++m) {
+      Game gm = world_now[m];
+      record_future_point(gm, opp, future_traj[m][0]);
+      if (!gm.p[opp].alive || gm.p[opp].unknown) {
+        for (int h = 1; h <= FUTURE_H; ++h) future_traj[m][h] = future_traj[m][0];
+        continue;
+      }
+      for (int h = 1; h <= FUTURE_H; ++h) {
+        if (bg.hard_stop()) {
+          future_traj[m][h] = future_traj[m][h - 1];
+          continue;
+        }
+        mi.bind_live_map(cf, gm);
+        Action acts[MAXP]{};
+        if (gm.p[me].alive && gm.p[me].st == S_FREE) {
+          const Vec2 safe_mv = steer_avoid_pit(cf, *gm.live, gm.t, gm.p[me], my_cont);
+          acts[me].mx = safe_mv.x;
+          acts[me].my = safe_mv.y;
+        }
+        acts[opp] = opp_policy(m, gm, gi, mi, cached_my_throw_issue_t, /*allow_react=*/true);
+        gm.over = false;
+        gm.step(acts);
+        bg.add_steps(1);
+        record_future_point(gm, opp, future_traj[m][h]);
+      }
+    }
+  }
+
+  static void record_future_point(const Game& g, int opp, OppFuturePoint& out) {
+    const Player& P = g.p[opp];
+    const Dart& D = g.d[opp];
+    out.x = P.x;
+    out.y = P.y;
+    out.vx = P.vx;
+    out.vy = P.vy;
+    out.st = P.st;
+    out.timer = P.timer;
+    out.cd = P.cd;
+    out.dart_st = D.st;
+    out.dart_x = D.x;
+    out.dart_y = D.y;
+    out.alive = P.alive ? 1 : 0;
+    out.valid = (!P.unknown) ? 1 : 0;
+  }
+
+  // Simulates cf.recall_pre + 1 steps in W_APPROACH (with reactive enemy throw/slash) to test if channeling S_RECALL is safe
+  bool simulate_w1_recall_safety(const GameInfo& gi, const MapIntel& mi, int opp, BudgetGuard& bg) const {
+    const Config& cf = gi.cfg;
+    const int me = gi.seat;
+    Game g = world_now[W_APPROACH];
+    if (!g.p[me].alive || g.d[me].st != D_GROUND) return false;
+    const int sim_h = static_cast<int>(iclamp(cf.recall_pre + 1, 1LL, 20LL));
+    for (int s = 0; s < sim_h; ++s) {
+      if (bg.hard_stop()) return false;
+      mi.bind_live_map(cf, g);
+      Action acts[MAXP]{};
+      if (s == 0 && g.p[me].st == S_FREE) {
+        acts[me].act = A_RECALL;
+      }
+      acts[opp] = opp_policy(W_AGGRO, g, gi, mi, cached_my_throw_issue_t, /*allow_react=*/true);
+      // Allow opponent in recall-safety probe to throw at stationary recalling player once recall is visible!
+      if (s >= cf.delay + 1 && g.p[opp].alive && !g.p[opp].unknown &&
+          g.p[opp].st == S_FREE && g.d[opp].st == D_HAND) {
+        const i64 dist = ilen(g.p[me].x - g.p[opp].x, g.p[me].y - g.p[opp].y);
+        if (dist <= cf.range + cf.body_r &&
+            !wall_between(*g.live, g.p[opp].x, g.p[opp].y, g.p[me].x, g.p[me].y)) {
+          acts[opp].act = A_THROW;
+          acts[opp].ax = g.p[me].x - g.p[opp].x;
+          acts[opp].ay = g.p[me].y - g.p[opp].y;
+        }
+      }
+      g.over = false;
+      g.step(acts);
+      bg.add_steps(1);
+      if (!g.p[me].alive || g.p[me].st == S_STUN) return false;
+    }
+    return true;
+  }
+
+  void append_phantom_ray(const PhantomRay& cand) {
+    if (cand.max_dist < 200 || cand.weight <= 1e-4) return;
+    // Merge nearly colinear rays on the same release_t (cos >= 998 permil, ~3.6 deg)
+    for (int i = 0; i < n_phantoms; ++i) {
+      PhantomRay& ex = phantoms[i];
+      if (ex.release_t == cand.release_t &&
+          ilen(ex.x0 - cand.x0, ex.y0 - cand.y0) <= 180 &&
+          (ex.ux * cand.ux + ex.uy * cand.uy) >= 998LL * UNIT) {
+        ex.weight += cand.weight;
+        ex.max_dist = imax(ex.max_dist, cand.max_dist);
+        return;
+      }
+    }
+    if (n_phantoms < MAX_PHANTOMS) {
+      phantoms[n_phantoms++] = cand;
+      return;
+    }
+    // Replace weakest ray if buffer is full
+    int min_idx = 0;
+    for (int i = 1; i < MAX_PHANTOMS; ++i) {
+      if (phantoms[i].weight < phantoms[min_idx].weight) min_idx = i;
+    }
+    if (cand.weight > phantoms[min_idx].weight) {
+      phantoms[min_idx] = cand;
+    }
+  }
+
+  // Constructs blind-window PhantomRay envelope across tau_issue in [t_obs .. o.t + 2]
+  void build_blind_window_phantoms(const GameInfo& gi, const MapIntel& mi,
+      const SelfHistory& hist, const SideChannel& sc, const Obs& o, int opp, i64 t_obs) {
+    const Config& cf = gi.cfg;
+    n_phantoms = 0;
+
+    // Zero-delay side-channel suppression: parried opponent is locked in S_SLASHED; clashed dart is grounded!
+    if (sc.dart_parried_now || sc.dart_clashed_now) return;
+
+    // Case A: Opponent observed winding up S_THROW at t_obs -> exact deterministic ray
+    if (o.p[opp].vis && o.p[opp].st == S_THROW) {
+      const i64 rel_t = t_obs + imax(0LL, o.p[opp].timer - 1);
+      const int f_rel = mi.fallen_waves_at(cf, rel_t);
+      const Map& m_rel = *mi.wave_maps[static_cast<size_t>(f_rel)];
+      const Vec2 u = norm_move(o.p[opp].ax, o.p[opp].ay, UNIT);
+      if (u.x != 0 || u.y != 0) {
+        i64 hx = 0;
+        i64 hy = 0;
+        const i64 end_x = o.p[opp].x + rdiv(u.x * cf.range, UNIT);
+        const i64 end_y = o.p[opp].y + rdiv(u.y * cf.range, UNIT);
+        const bool hit_w = seg_wall(m_rel, o.p[opp].x, o.p[opp].y, end_x, end_y, hx, hy);
+        PhantomRay pr;
+        pr.x0 = o.p[opp].x;
+        pr.y0 = o.p[opp].y;
+        pr.ux = u.x;
+        pr.uy = u.y;
+        pr.max_dist = hit_w ? ilen(hx - pr.x0, hy - pr.y0) : cf.range;
+        pr.release_t = rel_t;
+        pr.weight = 1.0;
+        append_phantom_ray(pr);
+      }
+      return;
+    }
+
+    // Only armed opponents (D_HAND) can launch blind-window phantom darts
+    if (o.d[opp].st != D_HAND) return;
+
+    const i64 max_threat_r = cf.range + 1500;
+    const int learned_alpha_permil = static_cast<int>(
+        aim_lead_weights[1] * 500.0 + aim_lead_weights[2] * 1000.0 + 0.5);
+    const int ray_alphas[3] = {0, 1000, learned_alpha_permil};
+    const double ray_probs[3] = {
+        aim_lead_weights[0],
+        aim_lead_weights[2],
+        aim_lead_weights[1],
+    };
+
+    if (o.p[opp].vis) {
+      // Visible armed opponent: iterate unobserved issue ticks tau in [t_obs .. o.t + 2]
+      const i64 earliest_free = (o.p[opp].st == S_FREE) ? t_obs : (t_obs + o.p[opp].timer);
+      for (i64 tau = imax(t_obs, earliest_free); tau <= o.t + 2; ++tau) {
+        const i64 rel_t = tau + imax(0LL, cf.throw_pre - 1);
+        // Query opponent position at rel_t from our bridged / forward world trajectory
+        i64 ox = world_now[top_w1].p[opp].x;
+        i64 oy = world_now[top_w1].p[opp].y;
+        if (rel_t < o.t) {
+          const i64 num = rel_t - t_obs;
+          const i64 den = imax(1LL, o.t - t_obs);
+          ox = o.p[opp].x + rdiv((world_now[top_w1].p[opp].x - o.p[opp].x) * num, den);
+          oy = o.p[opp].y + rdiv((world_now[top_w1].p[opp].y - o.p[opp].y) * num, den);
+        } else if (rel_t - o.t <= FUTURE_H) {
+          ox = future_traj[top_w1][rel_t - o.t].x;
+          oy = future_traj[top_w1][rel_t - o.t].y;
+        }
+        if (ilen(ox - o.me().x, oy - o.me().y) > max_threat_r) continue;
+
+        emit_three_lead_rays_at_tau(cf, mi, hist, o, ox, oy, tau, rel_t, 0.22, ray_alphas, ray_probs);
+      }
+    } else if (n_hidden > 0) {
+      // Hidden grass armed particles within range + 1500mm:
+      // By Exact Stealth Invariant (expose == 0 at t_obs), tau >= t_obs!
+      for (int k = 0; k < n_hidden; ++k) {
+        const BeliefParticle& bp = hidden_particles[k];
+        if (ilen(bp.x - o.me().x, bp.y - o.me().y) > max_threat_r) continue;
+        // Sample representative blind-window ticks {t_obs + 1, o.t, o.t + 1} to cover early/now/imminent ambush
+        const i64 sample_taus[3] = {imin(o.t, t_obs + 1), o.t, o.t + 1};
+        for (int ti = 0; ti < 3; ++ti) {
+          const i64 tau = sample_taus[ti];
+          if (ti > 0 && tau == sample_taus[ti - 1]) continue;
+          const i64 rel_t = tau + imax(0LL, cf.throw_pre - 1);
+          emit_three_lead_rays_at_tau(
+              cf, mi, hist, o, bp.x, bp.y, tau, rel_t, 0.26 * bp.weight, ray_alphas, ray_probs);
+        }
+      }
+    }
+  }
+
+  void emit_three_lead_rays_at_tau(const Config& cf, const MapIntel& mi, const SelfHistory& hist,
+      const Obs& o, i64 ox, i64 oy, i64 tau_issue, i64 rel_t, double base_tau_w,
+      const int ray_alphas[3], const double ray_probs[3]) {
+    const i64 t_seen = imax(0LL, tau_issue - cf.delay);
+    const SelfFrame* sf_seen = hist.at(t_seen);
+    const Player& me_seen = (sf_seen != nullptr) ? sf_seen->me : o.me();
+    const Dart& md_seen = (sf_seen != nullptr) ? sf_seen->md : o.my_dart();
+
+    const int f_seen = mi.fallen_waves_at(cf, t_seen);
+    const Map& m_seen = *mi.wave_maps[static_cast<size_t>(f_seen)];
+    const bool me_stealthed =
+        (cell_of_point(cf, m_seen, me_seen.x, me_seen.y, t_seen) == C_GRASS) &&
+        (me_seen.expose <= 0) && !dart_flying(md_seen.st) && (md_seen.st != D_RISE) &&
+        (ilen(me_seen.x - ox, me_seen.y - oy) > cf.see_r);
+    const double vis_mul = me_stealthed ? 0.18 : 1.0;
+
+    const int f_rel = mi.fallen_waves_at(cf, rel_t);
+    const Map& m_rel = *mi.wave_maps[static_cast<size_t>(f_rel)];
+
+    const i64 dist = ilen(me_seen.x - ox, me_seen.y - oy);
+    const i64 avg_spd = imax(cf.dart_vmin, cf.dart_v - 3 * cf.dart_dec);
+    const i64 fly_steps = iclamp(rdiv(dist, imax(1LL, avg_spd)), 1LL, 12LL);
+    const i64 lead_steps = iclamp(cf.delay + imax(0LL, cf.throw_pre - 1) + fly_steps, 1LL, 14LL);
+
+    for (int r = 0; r < 3; ++r) {
+      i64 tx = me_seen.x + rdiv(me_seen.vx * lead_steps * ray_alphas[r], 1000);
+      i64 ty = me_seen.y + rdiv(me_seen.vy * lead_steps * ray_alphas[r], 1000);
+      tx = iclamp(tx, cf.body_r, m_rel.width() - cf.body_r);
+      ty = iclamp(ty, cf.body_r, m_rel.height() - cf.body_r);
+
+      const Vec2 u = norm_move(tx - ox, ty - oy, UNIT);
+      if (u.x == 0 && u.y == 0) continue;
+
+      i64 hx = 0;
+      i64 hy = 0;
+      const i64 end_x = ox + rdiv(u.x * cf.range, UNIT);
+      const i64 end_y = oy + rdiv(u.y * cf.range, UNIT);
+      const bool hit_w = seg_wall(m_rel, ox, oy, end_x, end_y, hx, hy);
+      const i64 max_d = hit_w ? ilen(hx - ox, hy - oy) : cf.range;
+
+      // Skip rays blocked by an immediate wall right in front of the thrower
+      if (max_d < imax(1200LL, dist - 900)) continue;
+
+      PhantomRay pr;
+      pr.x0 = ox;
+      pr.y0 = oy;
+      pr.ux = u.x;
+      pr.uy = u.y;
+      pr.max_dist = max_d;
+      pr.release_t = rel_t;
+      pr.weight = base_tau_w * vis_mul * ray_probs[r];
+      append_phantom_ray(pr);
+    }
   }
 };
 
@@ -1537,6 +3189,15 @@ struct BoomerangBot {
   TacticalSearch searcher;
   i64 max_step_100ns = 0;
   int max_sim_steps = 0;
+#ifdef LOCAL_DIAG
+  int diag_seat = 0;
+  i64 diag_turns = 0;
+  i64 diag_sum_sim = 0;
+  i64 diag_t0_100ns = 0;
+  i64 diag_post0_sum_100ns = 0;
+  i64 diag_post0_max_100ns = 0;
+  i64 diag_max_world_spread_mm = 0;
+#endif
 
   void init(const GameInfo& gi) {
     dirs.init();
@@ -1545,6 +3206,15 @@ struct BoomerangBot {
     pred.init(gi);
     max_step_100ns = 0;
     max_sim_steps = 0;
+#ifdef LOCAL_DIAG
+    diag_seat = gi.seat;
+    diag_turns = 0;
+    diag_sum_sim = 0;
+    diag_t0_100ns = 0;
+    diag_post0_sum_100ns = 0;
+    diag_post0_max_100ns = 0;
+    diag_max_world_spread_mm = 0;
+#endif
   }
 
   Action safe_idle_step(const GameInfo& gi, const Obs& o) const {
@@ -1627,11 +3297,37 @@ struct BoomerangBot {
     if (bg.sim_steps > max_sim_steps) max_sim_steps = bg.sim_steps;
 
 #ifdef LOCAL_DIAG
-    if (o.t % 200 == 199) {
+    ++diag_turns;
+    diag_sum_sim += bg.sim_steps;
+    if (o.t == 0) {
+      diag_t0_100ns = elapsed;
+    } else {
+      diag_post0_sum_100ns += elapsed;
+      if (elapsed > diag_post0_max_100ns) diag_post0_max_100ns = elapsed;
+    }
+    if (opp >= 0 && opp < gi.n && o.p[opp].alive) {
+      for (int a = 0; a < W_COUNT; ++a) {
+        for (int b = a + 1; b < W_COUNT; ++b) {
+          const i64 sp = ilen(pred.world_now[a].p[opp].x - pred.world_now[b].p[opp].x,
+                              pred.world_now[a].p[opp].y - pred.world_now[b].p[opp].y);
+          if (sp > diag_max_world_spread_mm) diag_max_world_spread_mm = sp;
+        }
+      }
+    }
+    if (o.t % 25 == 24) {
+      const i64 post_turns = imax(1LL, diag_turns - 1);
       std::cerr << "[DIAG] map=" << static_cast<int>(mi.kind)
                 << " seat=" << gi.seat << " t=" << o.t
-                << " max_us=" << (max_step_100ns / 10)
-                << " max_sim=" << max_sim_steps << "\n";
+                << " sim_now=" << bg.sim_steps
+                << " avg_sim=" << (diag_sum_sim / diag_turns)
+                << " max_sim=" << max_sim_steps
+                << " bridge_sim=" << pred.last_bridge_sim_steps
+                << " fwd_sim=" << pred.last_forward_sim_steps
+                << " avg_us=" << ((diag_post0_sum_100ns / post_turns) / 10)
+                << " max_us=" << (diag_post0_max_100ns / 10)
+                << " spread_mm=" << diag_max_world_spread_mm
+                << " top_w=" << pred.top_w1 << ":" << pred.world_w[pred.cur_ctx][pred.top_w1]
+                << std::endl;
     }
 #endif
     return chosen;
