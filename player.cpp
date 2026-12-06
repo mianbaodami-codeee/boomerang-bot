@@ -1,4 +1,4 @@
-// Boomerang 1v1 Bot — v0.6-m5m6
+// Boomerang 1v1 Bot — v0.7-step7
 // Team: Antigravity (Carbon: Strategy & Search) x Codex (Astra + Sol: Implementation & Perf)
 // Implemented Units:
 //   [COMPLETE / FROZEN] M1: Core Types, Fast Integer Geometry, Action Sanitizer & Dual BudgetGuard
@@ -1151,6 +1151,78 @@ inline SideChannel detect_side_channels(const GameInfo& gi, const MapIntel& mi,
 //     Calibration, Aim-Lead Profiler, Grass Stealth Grid & PhantomRay Builder
 // ============================================================================
 
+// The referee charges parsing and sending the action as well as decide().
+// Leave that margin outside the search deadline and keep the frozen step cap.
+struct TurnClock {
+  static void start(BudgetGuard& bg, i64 step_ms) {
+    const i64 allowance = iclamp(step_ms > 0 ? step_ms : 10, 1LL, 10LL);
+    bg.start(allowance);
+    bg.cap_stage_a2 = bg.cap_throw = bg.cap_hard;
+    bg.cpu_soft_100ns = allowance * 8350;
+    bg.cpu_hard_100ns = allowance * 8620;
+    bg.wall_hard_ns = allowance * 886000LL;
+  }
+
+  static i64 elapsed(const BudgetGuard& bg) {
+    if (bg.cpu_t0_100ns >= 0) {
+      const i64 now = thread_cpu_100ns();
+      if (now >= bg.cpu_t0_100ns) return now - bg.cpu_t0_100ns;
+    }
+    return (BudgetGuard::steady_ns() - bg.wall_t0_ns) / 100;
+  }
+
+  static bool wall_done(const BudgetGuard& bg) {
+    return BudgetGuard::steady_ns() - bg.wall_t0_ns >= bg.wall_hard_ns;
+  }
+
+  static bool within(const BudgetGuard& bg, i64 cpu_limit) {
+    if (bg.sim_steps >= bg.cap_hard) return false;
+    if (elapsed(bg) >= imin(cpu_limit, bg.cpu_soft_100ns)) return false;
+    return !wall_done(bg);
+  }
+
+  static bool can_start(const BudgetGuard& bg) { return within(bg, bg.cpu_soft_100ns); }
+};
+
+// MapIntel's walk graph and scratch storage, with cancellation between heap batches.
+// A caller must publish the field only on success.
+static bool walk_field_until(const MapIntel& mi, int wave, int goal, int* field,
+    const BudgetGuard& bg) {
+  if (!TurnClock::can_start(bg)) return false;
+  std::fill_n(field, mi.ncells, -1);
+  const CellSafety* cells = &mi.safety[static_cast<size_t>(wave) * mi.ncells];
+  if (!cells[goal].walkable) return true;
+  int* heap = mi.heap_buf;
+  constexpr int shift = 13, mask = (1 << shift) - 1;
+  int size = 1, popped = 0;
+  heap[0] = goal;
+  field[goal] = 0;
+  const auto less_cost = [](int a, int b) { return a > b; };
+  while (size > 0) {
+    if ((++popped & 31) == 0 && !TurnClock::can_start(bg)) return false;
+    std::pop_heap(heap, heap + size, less_cost);
+    const int item = heap[--size], id = item & mask, cost = item >> shift;
+    if (cost != field[id]) continue;
+    const int x = id % mi.nx, y = id / mi.nx;
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        if ((!dx && !dy) || x + dx < 0 || x + dx >= mi.nx ||
+            y + dy < 0 || y + dy >= mi.ny) continue;
+        const int next = id + dy * mi.nx + dx;
+        if (!cells[next].walkable || (dx && dy &&
+            (!cells[id + dx].walkable || !cells[id + dy * mi.nx].walkable))) continue;
+        const int candidate = cost + ((dx && dy) ? 14 : 10);
+        if (field[next] >= 0 && field[next] <= candidate) continue;
+        if (size == MapIntel::MAXC * 4) return false;
+        field[next] = candidate;
+        heap[size++] = (candidate << shift) | next;
+        std::push_heap(heap, heap + size, less_cost);
+      }
+    }
+  }
+  return true;
+}
+
 enum WorldId {
   W_INERTIA = 0,
   W_APPROACH = 1,
@@ -1217,7 +1289,7 @@ struct OppPredRecord {
 
 struct OppPredictor {
   static constexpr int MAX_PHANTOMS = 3 * 3 * (MAX_DELAY + 3);
-  static constexpr int FUTURE_H = MAX_DELAY;
+  static constexpr int FUTURE_H = 32;
   static constexpr double kEta4 = 0.22;
   static constexpr double kEta8 = 0.11;
   static constexpr double kPriorFloor = 0.20;
@@ -1441,18 +1513,20 @@ struct OppPredictor {
     }
 
     // ------------------------------------------------------------------------
-    // 1. Precompute enemy grounded-dart shortest path field (0-alloc, ~0.11us)
+    // 1. Precompute the walk field for the enemy's grounded dart
     // ------------------------------------------------------------------------
-    has_opp_dart_dist = false;
-    if (o.d[opp].st == D_GROUND) {
-      opp_dart_goal_x = o.d[opp].x;
-      opp_dart_goal_y = o.d[opp].y;
+    const Dart& observed_dart = o.d[opp];
+    const bool cached_field = has_opp_dart_dist && opp_dart_goal_wave == fallen_obs &&
+        opp_dart_goal_x == observed_dart.x && opp_dart_goal_y == observed_dart.y;
+    has_opp_dart_dist = observed_dart.st == D_GROUND && cached_field;
+    if (observed_dart.st == D_GROUND && !has_opp_dart_dist) {
+      opp_dart_goal_x = observed_dart.x;
+      opp_dart_goal_y = observed_dart.y;
       opp_dart_goal_wave = fallen_obs;
-      int dgx = static_cast<int>(iclamp(cell_index(opp_dart_goal_x), 0, mi.nx - 1));
-      int dgy = static_cast<int>(iclamp(cell_index(opp_dart_goal_y), 0, mi.ny - 1));
-      if (!bg.soft_stop() && mi.snap_to_walkable_cell(fallen_obs, dgx, dgy, dgx, dgy)) {
-        mi.bfs_walk_dist(fallen_obs, dgx, dgy, opp_dart_dist);
-        has_opp_dart_dist = true;
+      int gx = static_cast<int>(iclamp(cell_index(opp_dart_goal_x), 0, mi.nx - 1));
+      int gy = static_cast<int>(iclamp(cell_index(opp_dart_goal_y), 0, mi.ny - 1));
+      if (TurnClock::can_start(bg) && mi.snap_to_walkable_cell(fallen_obs, gx, gy, gx, gy)) {
+        has_opp_dart_dist = walk_field_until(mi, fallen_obs, gy * mi.nx + gx, opp_dart_dist, bg);
       }
     }
 
@@ -1480,7 +1554,8 @@ struct OppPredictor {
       last_vis_opp = o.p[opp];
     } else {
       // Stealth observation (vis == 0): propagate 36x24 grass grid & extract <= 3 belief peaks
-      update_grass_belief(gi, mi, hist, o, t_obs, fallen_obs);
+      n_hidden = 0;
+      if (TurnClock::can_start(bg)) update_grass_belief(gi, mi, hist, o, t_obs, fallen_obs, bg);
     }
 
     // ------------------------------------------------------------------------
@@ -1523,7 +1598,7 @@ struct OppPredictor {
 
       for (auto& point : bridge_traj[m]) point = OppFuturePoint{};
       record_future_point(gm, opp, bridge_traj[m][0]);
-      if ((m == W_INERTIA || !bg.soft_stop()) && !gm.p[opp].unknown) {
+      if ((m == W_INERTIA || TurnClock::can_start(bg)) && !gm.p[opp].unknown) {
         for (i64 s = t_obs; s < o.t && !bg.hard_stop(); ++s) {
           mi.bind_live_map(cf, gm);
           Action acts[MAXP]{};
@@ -1531,7 +1606,8 @@ struct OppPredictor {
           if (sfs != nullptr) {
             acts[me] = sfs->sent;
           }
-          acts[opp] = opp_policy(m, gm, gi, mi, issue_at[s - t_obs], true);
+          acts[opp] = opp_policy(m, gm, gi, mi, issue_at[s - t_obs], true, &bg);
+          if (bg.hard_stop()) break;
           gm.over = false;
           gm.step(acts);
           bg.add_steps(1);
@@ -1690,7 +1766,7 @@ struct OppPredictor {
     // ------------------------------------------------------------------------
     const int fwd_start = bg.sim_steps;
     rollout_future_trajectories(gi, mi, o, opp, surv_mask, bg);
-    if (o.my_dart().st == D_GROUND && cf.recall != 0 && surv_mask[W_APPROACH] && !bg.soft_stop()) {
+    if (o.my_dart().st == D_GROUND && cf.recall != 0 && surv_mask[W_APPROACH] && TurnClock::can_start(bg)) {
       recall_safe_in_w1 = simulate_w1_recall_safety(gi, mi, opp, bg);
     }
     last_forward_sim_steps = bg.sim_steps - fwd_start;
@@ -1714,7 +1790,7 @@ struct OppPredictor {
     // ------------------------------------------------------------------------
     // 6. Blind-Window PhantomRay Envelope Builder (tau in [t - delay .. t + 2])
     // ------------------------------------------------------------------------
-    if (!bg.soft_stop()) build_blind_window_phantoms(gi, mi, hist, sc, o, opp, t_obs, bg);
+    if (TurnClock::can_start(bg)) build_blind_window_phantoms(gi, mi, hist, sc, o, opp, t_obs, bg);
   }
 
   inline void step_update(const GameInfo& gi, const MapIntel& mi, const DirTables& dirs,
@@ -1727,7 +1803,12 @@ struct OppPredictor {
   //   can_perceive_my_dart <=> allow_react && dart_flying(md.st) && (g.t >= my_throw_issue_t + cf.delay + 1)
   Action opp_policy(int world_id, const Game& g, const GameInfo& gi, const MapIntel& mi,
       i64 my_throw_issue_t, bool allow_react) const {
-    return opp_policy_impl(world_id, g, gi.cfg, 1 - gi.seat, gi.seat, mi, my_throw_issue_t, allow_react);
+    return opp_policy(world_id, g, gi, mi, my_throw_issue_t, allow_react, nullptr);
+  }
+
+  Action opp_policy(int world_id, const Game& g, const GameInfo& gi, const MapIntel& mi,
+      i64 my_throw_issue_t, bool allow_react, const BudgetGuard* bg) const {
+    return opp_policy_impl(world_id, g, gi.cfg, 1 - gi.seat, gi.seat, mi, my_throw_issue_t, allow_react, bg);
   }
 
   // Exact U4 handoff signature overload (uses cached Config & my_throw_issue_t from update_and_bridge)
@@ -1742,20 +1823,21 @@ struct OppPredictor {
     // Search callers use opp_policy with the branch's actual origin tick.
     else if (g.t > last_turn_t) allow_react_to_my_dart = false;
     return opp_policy_impl(world_id, g, cached_cfg, opp_seat, my_seat, mi,
-        issue, allow_react_to_my_dart);
+        issue, allow_react_to_my_dart, nullptr);
   }
 
 private:
   // Simulates whether starting S_SLASH at g.t safely parries md at g.t + (cf.slash_pre - 1) Phase 4
   static bool can_safely_parry_my_dart(const Config& cf, const Map& m,
-      const Player& P, const Dart& md, const Player& M, Vec2& out_aim) {
+      const Player& P, const Dart& md, const Player& M, Vec2& out_aim, const BudgetGuard* bg) {
     if (!cf.block || P.st != S_FREE || !dart_flying(md.st)) return false;
-    const int pre_steps = static_cast<int>(imax(0LL, cf.slash_pre - 1));
+    const i64 pre_steps = cf.slash_pre - 1;
     Player p_sim = P;
     Dart d_sim = md;
     const i64 hit_r = cf.body_r + cf.dart_r;
 
-    for (int s = 0; s < pre_steps; ++s) {
+    for (i64 s = 0; s < pre_steps; ++s) {
+      if (bg && (s & 15) == 15 && bg->hard_stop()) return false;
       const i64 p_px = p_sim.x;
       const i64 p_py = p_sim.y;
       i64 dvx = -p_sim.vx;
@@ -1905,13 +1987,14 @@ private:
   }
 
   static bool dash_landing_pit_safe(const Config& cf, const Map& m, i64 t,
-      const Player& P, Vec2 ddir) {
+      const Player& P, Vec2 ddir, const BudgetGuard* bg) {
     i64 x = P.x;
     i64 y = P.y;
     i64 vx = P.vx;
     i64 vy = P.vy;
     // Windup steps: decelerate and check pit
     for (i64 s = 0; s < cf.dash_pre; ++s) {
+      if (bg && (s & 15) == 15 && bg->hard_stop()) return false;
       i64 dvx = -vx;
       i64 dvy = -vy;
       cap_len(dvx, dvy, cf.acc);
@@ -1922,6 +2005,7 @@ private:
     }
     // Dash travel steps: pit only checked on final dash_t step
     for (i64 s = 0; s < cf.dash_t; ++s) {
+      if (bg && (s & 15) == 15 && bg->hard_stop()) return false;
       i64 dvx = rdiv(ddir.x * cf.dash_v, UNIT);
       i64 dvy = rdiv(ddir.y * cf.dash_v, UNIT);
       move_body(m, cf.body_r, x, y, dvx, dvy);
@@ -2010,7 +2094,7 @@ private:
 
   Action opp_policy_impl(int world_id, const Game& g, const Config& cf,
       int opp, int me, const MapIntel& mi,
-      i64 my_throw_issue_t, bool allow_react) const {
+      i64 my_throw_issue_t, bool allow_react, const BudgetGuard* bg) const {
     Action a{};
     if (opp < 0 || opp >= g.n || me < 0 || me >= g.n) return a;
     const Player& P = g.p[opp];
@@ -2059,7 +2143,7 @@ private:
       if (P.st == S_FREE && od.st == D_HAND && cf.block && world_id != W_BRAKE) {
         Vec2 parry_aim{};
         if ((threatens || world_id == W_AGGRO) &&
-            can_safely_parry_my_dart(cf, lm, P, md, M, parry_aim)) {
+            can_safely_parry_my_dart(cf, lm, P, md, M, parry_aim, bg)) {
           if (world_id == W_AGGRO || world_id == W_INERTIA ||
               world_id == W_APPROACH || world_id == W_KITE) {
             a.act = A_MELEE;
@@ -2074,7 +2158,7 @@ private:
         a.mx = ev.x;
         a.my = ev.y;
         if (world_id == W_AGGRO && P.st == S_FREE && P.cd == 0 &&
-            dash_landing_pit_safe(cf, lm, g.t, P, ev)) {
+            dash_landing_pit_safe(cf, lm, g.t, P, ev, bg)) {
           a.act = A_DASH;
           a.ax = ev.x;
           a.ay = ev.y;
@@ -2102,7 +2186,7 @@ private:
       const i64 max_rush_dist = cf.dash_v * cf.dash_t + reach;
       if (P.cd == 0 && dist > reach && dist <= max_rush_dist && (is_slash || !kick_immune)) {
         const Vec2 ddir = norm_move(M.x - P.x, M.y - P.y, UNIT);
-        if (dash_landing_pit_safe(cf, lm, g.t, P, ddir)) {
+        if (dash_landing_pit_safe(cf, lm, g.t, P, ddir, bg)) {
           a.act = A_DASH;
           a.ax = ddir.x;
           a.ay = ddir.y;
@@ -2407,7 +2491,7 @@ private:
   // Propagates 36x24 grass stealth probability grid, applies exact negative-info culling,
   // and extracts up to K=3 BeliefParticles strictly on live C_GRASS cells.
   void update_grass_belief(const GameInfo& gi, const MapIntel& mi, const SelfHistory& hist,
-      const Obs& o, i64 t_obs, int fallen_obs) {
+      const Obs& o, i64 t_obs, int fallen_obs, const BudgetGuard& bg) {
     const Config& cf = gi.cfg;
     const int opp = 1 - gi.seat;
     const Map& wf = *mi.wave_maps[static_cast<size_t>(fallen_obs)];
@@ -2450,6 +2534,7 @@ private:
     for (int step = 0; step < steps_adv; ++step) {
       for (int i = 0; i < mi.ncells; ++i) grass_tmp[i] = 0.0f;
       for (int gy = 0; gy < mi.ny; ++gy) {
+        if ((gy & 3) == 0 && bg.hard_stop()) return;
         for (int gx = 0; gx < mi.nx; ++gx) {
           const float p = grass_prob[gy * mi.nx + gx];
           if (p <= 1e-7f) continue;
@@ -2485,6 +2570,7 @@ private:
         }
       }
       for (int i = 0; i < mi.ncells; ++i) grass_prob[i] = grass_tmp[i];
+      ++last_grass_obs_t;
     }
     last_grass_obs_t = t_obs;
 
@@ -2529,7 +2615,7 @@ private:
     }
 
     // Connected-component + greedy NMS peak clustering (extracts up to K = 3 C_GRASS particles)
-    extract_grass_particles(mi, wf);
+    extract_grass_particles(mi, wf, bg);
 
     // Flag hidden_armed_threat if enemy holds dart and any belief particle is within 7.5m (range + 300)
     const i64 threat_dist = cf.range + cf.body_r;
@@ -2543,7 +2629,7 @@ private:
     }
   }
 
-  void extract_grass_particles(const MapIntel& mi, const Map& wf) {
+  void extract_grass_particles(const MapIntel& mi, const Map& wf, const BudgetGuard& bg) {
     n_hidden = 0;
     for (int i = 0; i < mi.ncells; ++i) comp_mark[i] = -1;
 
@@ -2556,6 +2642,7 @@ private:
     int n_comps = 0;
 
     for (int s = 0; s < mi.ncells; ++s) {
+      if ((s & 127) == 0 && bg.hard_stop()) return;
       if (comp_mark[s] >= 0 || grass_prob[s] <= 1e-6f || wf.at(s % mi.nx, s / mi.nx) != C_GRASS) {
         continue;
       }
@@ -2565,6 +2652,7 @@ private:
       bfs_queue[qt++] = s;
       comp_mark[s] = cid;
       while (qh < qt) {
+        if ((qh & 63) == 0 && bg.hard_stop()) return;
         const int u = bfs_queue[qh++];
         const float pu = grass_prob[u];
         comps[cid].mass += static_cast<double>(pu);
@@ -2616,6 +2704,7 @@ private:
       int best_extra = -1;
       float best_p = 0.0f;
       for (int id = 0; id < mi.ncells; ++id) {
+        if ((id & 127) == 0 && bg.hard_stop()) { n_hidden = 0; return; }
         const float p = grass_prob[id];
         if (p <= 1e-5f || wf.at(id % mi.nx, id / mi.nx) != C_GRASS) continue;
         const int gx = id % mi.nx;
@@ -2644,6 +2733,7 @@ private:
     for (int k = 0; k < n_hidden; ++k) chosen_w[k] = 0.0;
     double total_w = 0.0;
     for (int id = 0; id < mi.ncells; ++id) {
+      if ((id & 127) == 0 && bg.hard_stop()) { n_hidden = 0; return; }
       const float p = grass_prob[id];
       if (p <= 1e-7f) continue;
       const int gx = id % mi.nx;
@@ -2777,7 +2867,7 @@ private:
     }
   }
 
-  // Genuinely rolls all 8 worlds forward FUTURE_H = 16 steps via Game::step
+  // Forward trajectories include the later intercepts used by the wider throw fan.
   void rollout_future_trajectories(const GameInfo& gi, const MapIntel& mi,
       const Obs& o, int opp, const bool* survived, BudgetGuard& bg) {
     const Config& cf = gi.cfg;
@@ -2789,9 +2879,8 @@ private:
       record_future_point(gm, opp, future_traj[m][0]);
       future_traj[m][0].valid = survived[m] || !gm.p[opp].unknown;
       for (int h = 1; h <= FUTURE_H; ++h) future_traj[m][h] = OppFuturePoint{};
-      if (!survived[m] || !gm.p[opp].alive || gm.p[opp].unknown || bg.soft_stop()) continue;
-      const int horizon = static_cast<int>(imax(16LL, cf.delay));
-      for (int h = 1; h <= horizon && !bg.hard_stop(); ++h) {
+      if (!survived[m] || !gm.p[opp].alive || gm.p[opp].unknown || !TurnClock::can_start(bg)) continue;
+      for (int h = 1; h <= FUTURE_H && !bg.hard_stop(); ++h) {
         mi.bind_live_map(cf, gm);
         Action acts[MAXP]{};
         if (gm.p[me].alive && gm.p[me].st == S_FREE) {
@@ -2799,7 +2888,8 @@ private:
           acts[me].mx = safe_mv.x;
           acts[me].my = safe_mv.y;
         }
-        acts[opp] = opp_policy(m, gm, gi, mi, cached_my_throw_issue_t, /*allow_react=*/true);
+        acts[opp] = opp_policy(m, gm, gi, mi, cached_my_throw_issue_t, true, &bg);
+        if (bg.hard_stop()) break;
         gm.over = false;
         gm.step(acts);
         bg.add_steps(1);
@@ -2842,7 +2932,7 @@ private:
       if (s == 0 && g.p[me].st == S_FREE) {
         acts[me].act = A_RECALL;
       }
-      acts[opp] = opp_policy(W_AGGRO, g, gi, mi, cached_my_throw_issue_t, /*allow_react=*/true);
+      acts[opp] = opp_policy(W_AGGRO, g, gi, mi, cached_my_throw_issue_t, true, &bg);
       // Allow opponent in recall-safety probe to throw at stationary recalling player once recall is visible!
       if (s >= cf.delay + 1 && g.p[opp].alive && !g.p[opp].unknown &&
           g.p[opp].st == S_FREE && g.d[opp].st == D_HAND) {
@@ -2854,6 +2944,7 @@ private:
           acts[opp].ay = g.p[me].y - g.p[opp].y;
         }
       }
+      if (bg.hard_stop()) return false;
       g.over = false;
       g.step(acts);
       bg.add_steps(1);
@@ -2912,7 +3003,7 @@ private:
         aim_lead_weights[1] * 500.0 + aim_lead_weights[2] * 1000.0 + 0.5);
     const int alphas[3] = {0, 1000, learned_alpha};
     const double probs[3] = {aim_lead_weights[0], aim_lead_weights[2], aim_lead_weights[1]};
-    for (i64 tau = t_obs; tau <= o.t + 2 && !bg.soft_stop(); ++tau) {
+    for (i64 tau = t_obs; tau <= o.t + 2 && TurnClock::can_start(bg); ++tau) {
       const i64 rel_t = tau + cf.throw_pre - 1;
       if (tau >= o.t && sc.dart_clashed_now) continue;
       if (tau >= o.t && (sc.pushed || sc.dart_parried_now)) {
@@ -3005,6 +3096,14 @@ struct RolloutResult {
 };
 
 struct RolloutEvaluator {
+  // Clamp to the pickup lane so control is valuable even on a short lane.
+  static Vec2 pickup_cutoff(const Config& cf, const Player& enemy, const Dart& dart) {
+    const i64 gap = ilen(enemy.x - dart.x, enemy.y - dart.y);
+    const i64 screen = imin(iclamp(gap / 2, 2 * cf.pick_r, cf.slash_reach + 4 * cf.run_v), gap);
+    const Vec2 offset = norm_move(enemy.x - dart.x, enemy.y - dart.y, screen);
+    return {dart.x + offset.x, dart.y + offset.y};
+  }
+
   struct Sweep {
     i64 x0, y0, x1, y1;
     double weight;
@@ -3086,12 +3185,23 @@ struct RolloutEvaluator {
     const i64 radius = cf.body_r + cf.dart_r;
     const bool cover = wall_between(map, me.x, me.y, op.x, op.y);
     if (md.st == D_HAND && od.st == D_HAND) {
-      score += 105.0 - 0.065 * iabs(d - mi.prof.preferred_duel_dist);
-      if (cover && d > cf.slash_reach) score -= 75.0;
-    } else if (md.st == D_HAND && od.st == D_GROUND) {
-      const Vec2 v = norm_move(op.x - od.x, op.y - od.y, 2500);
-      const i64 miss = ilen(me.x - od.x - v.x, me.y - od.y - v.y);
-      score += 175.0 - 0.07 * miss;
+      const i64 blind_reach = cf.dart_v * imax(1LL, cf.delay + 1 - cf.throw_pre);
+      const i64 pocket = imax(cf.slash_reach + 2 * cf.run_v,
+          imin(mi.prof.preferred_duel_dist, blind_reach + radius + cf.run_v));
+      score += 125.0 - 0.075 * iabs(d - pocket);
+      if (cover && d > cf.slash_reach) score -= 95.0;
+      if (!cover && d <= pocket && od.st == D_HAND && op.st == S_FREE) {
+        score -= 0.045 * imax(0LL, cf.slash_reach + cf.run_v - d);
+      }
+    } else if (md.st == D_HAND && (od.st == D_GROUND || od.st == D_RISE)) {
+      const bool channeling = od.st == D_RISE && op.st == S_RECALL;
+      const Vec2 target = channeling ? Vec2{op.x, op.y} : pickup_cutoff(cf, op, od);
+      const i64 miss = ilen(me.x - target.x, me.y - target.y);
+      const i64 gain = ilen(op.x - od.x, op.y - od.y) - ilen(me.x - od.x, me.y - od.y);
+      const bool lane = !wall_between(map, me.x, me.y, target.x, target.y);
+      score += 320.0 - 0.11 * miss;
+      if (lane) score += 140.0 + 0.045 * iclamp(gain, -2000LL, 3500LL);
+      if (channeling && !cover && d <= cf.range + radius) score += 130.0;
     } else if (md.st != D_HAND && od.st == D_HAND) {
       score += cover ? 100.0 : -0.055 * imax(0LL, 6600 - d);
     }
@@ -3099,7 +3209,7 @@ struct RolloutEvaluator {
     if (md.st == D_GROUND) score -= 0.035 * ilen(md.x - me.x, md.y - me.y);
     if (md.st == D_RISE) score += 3.0 * (cf.recall_pre - md.left);
     score -= 150.0 * corridor(me, od, op, radius);
-    score += 120.0 * corridor(op, md, me, radius);
+    score += 235.0 * corridor(op, md, me, radius);
     if (dart_flying(md.st)) score -= 0.02 * ilen(md.x - me.x, md.y - me.y);
     return score;
   }
@@ -3155,8 +3265,10 @@ struct SearchController {
   bool recall_active = false;
   i64 recall_start_t = -1;
 
-  static constexpr int H = 14, L1 = 4, THROW_H = 16, MAX_A1 = 36, MAX_BEAM = 6;
-  static constexpr int RAY_H = 18;
+  static constexpr int H = 14, L1 = 4, DEEP_H = 27, THROW_H = 28;
+  static constexpr int MAX_A1 = 40, MAX_BEAM = 8, RAY_H = DEEP_H + 2;
+
+  enum class Response { Model, Left, Right, Coast, Counter, CounterLate };
 
   struct Plan {
     Action start{};
@@ -3164,6 +3276,9 @@ struct SearchController {
     int timed_melee = -1;
     bool dash_cancel = false;
     bool route_follow = false;
+    int throw_at = -1;
+    Action launch{};
+    int return_side = 0;
   };
 
   struct Path {
@@ -3174,6 +3289,11 @@ struct SearchController {
     int step = 0;
     double danger = 0.0;
     double p_parry = 0.0;
+    Vec2 disarmed_at{};
+    int disarm_step = -1;
+    int launch_step = -1;
+    bool early_hit = false;
+    bool return_hit = false;
     bool kick_started = false;
     bool kick_interrupt = false;
     bool hit = false;
@@ -3184,8 +3304,23 @@ struct SearchController {
 
   struct Candidate {
     Plan plan;
-    Path snap4[2];
+    Path snap4[3];
+    Path snap14[3];
+    Action follow14{};
     double score = -1e18;
+    double refined = -1e18;
+    int next_turn = 0;
+    int next_deep = 0;
+    bool second_ready = false;
+  };
+
+  struct MovementBeam {
+    int top[MAX_BEAM]{};
+    int count = 0;
+    Action best{};
+    double score = -1e18;
+    Action deeper{};
+    double deep_score = -1e18;
   };
 
   struct ThreatFrame {
@@ -3199,6 +3334,7 @@ struct SearchController {
     const DirTables& dirs;
     const OppPredictor& pred;
     const Obs& o;
+    const SelfHistory* hist;
     BudgetGuard& bg;
     int me, opp, wave;
     int main, second;
@@ -3210,6 +3346,11 @@ struct SearchController {
     bool forced_bridge = false;
     bool hybrid = false;
     bool pressing = false;
+    bool defending = false;
+    double left_share = 0.50;
+    bool committed_windup = false;
+    Action windup_move{};
+    int pull_side = 0;
     Vec2 guide{};
     const int* nav = nullptr;
     ThreatFrame phantom[RAY_H]{};
@@ -3220,8 +3361,50 @@ struct SearchController {
   int route[MapIntel::MAXC]{};
   int route_heap[MapIntel::MAXC]{};
   int route_pos[MapIntel::MAXC]{};
+  int disarm_field[MapIntel::MAXC]{};
+  int disarm_wave = -1, disarm_goal = -1;
   Candidate candidates[MAX_A1]{};
-  int last_a1_sim = 0, last_a2_sim = 0, last_melee_sim = 0, last_throw_sim = 0;
+  int last_a1_sim = 0, last_a2_sim = 0, last_deep_sim = 0;
+  int last_melee_sim = 0, last_throw_sim = 0, last_recall_sim = 0;
+  int last_throw_dirs = 0, last_throw_trials = 0;
+  i64 tracked_obs_t = -1, last_evasion_throw = -1, tracked_x = 0, tracked_y = 0;
+  i64 committed_throw = -1;
+  Action committed_move{};
+  int committed_pull = 0;
+  double evasion_left = 1.5, evasion_right = 1.5;
+
+  double estimate_evasion(const Turn& q) {
+    const Config& cf = q.gi.cfg;
+    const Player& observed = q.o.p[q.opp];
+    const i64 obs_t = imax(0LL, q.o.t - cf.delay);
+    if (observed.vis && obs_t > tracked_obs_t) {
+      const SelfFrame* frame = q.hist ? q.hist->at(obs_t - 1) : nullptr;
+      if (frame && obs_t == tracked_obs_t + 1 && frame->md.st == D_OUT &&
+          (observed.st == S_FREE || observed.st == S_DASH)) {
+        const Dart& dart = frame->md;
+        const i64 issue = frame->t - cf.throw_pre - dart.age;
+        const Vec2 axis = norm_move(dart.vx, dart.vy, UNIT);
+        const i64 ahead = (tracked_x - dart.x) * axis.x + (tracked_y - dart.y) * axis.y;
+        const i64 cross = (tracked_y - dart.y) * axis.x - (tracked_x - dart.x) * axis.y;
+        const i64 lateral = (observed.y - tracked_y) * axis.x -
+            (observed.x - tracked_x) * axis.y;
+        if (issue >= 0 && issue != last_evasion_throw && frame->t >= issue + cf.delay + 1 &&
+            ahead > 0 && ahead <= 4 * cf.dart_v * UNIT &&
+            iabs(cross) <= (cf.body_r + cf.dart_r + 2 * cf.run_v) * UNIT &&
+            iabs(lateral) >= cf.run_v * UNIT / 3) {
+          evasion_left = 0.92 * evasion_left + (lateral > 0 ? 1.0 : 0.0);
+          evasion_right = 0.92 * evasion_right + (lateral < 0 ? 1.0 : 0.0);
+          last_evasion_throw = issue;
+        }
+      }
+      tracked_obs_t = obs_t;
+      tracked_x = observed.x;
+      tracked_y = observed.y;
+    } else if (!observed.vis) {
+      tracked_obs_t = -1;
+    }
+    return fclamp(evasion_left / (evasion_left + evasion_right), 0.25, 0.75);
+  }
 
   void init(const MapIntel& mi) {
     for (int id = 0; id < mi.ncells; ++id) reverse_dash[id].clear();
@@ -3332,7 +3515,7 @@ struct SearchController {
     lower(target, 0);
     int count = 0;
     while (size > 0) {
-      if ((++count & 31) == 0 && q.bg.soft_stop()) return false;
+      if ((++count & 31) == 0 && !TurnClock::can_start(q.bg)) return false;
       const int v = pop();
       const int gx = v % mi.nx, gy = v / mi.nx;
       for (int dy = -1; dy <= 1; ++dy) {
@@ -3344,7 +3527,9 @@ struct SearchController {
           lower(u, route[v] + (dx && dy ? 14 : 10));
         }
       }
+      int incoming = 0;
       for (const IncomingDash& edge : reverse_dash[v]) {
+        if ((++incoming & 63) == 0 && !TurnClock::can_start(q.bg)) return false;
         if (q.wave <= edge.until_wave && field[edge.from].walkable) lower(edge.from, route[v] + dash_cost);
       }
     }
@@ -3400,7 +3585,9 @@ struct SearchController {
     const Player& p = q.o.me();
     const Dart& d = q.o.my_dart();
     const Map& lm = *mi.wave_maps[q.wave];
-    const Player& op = q.pred.world_now[q.main].p[q.opp];
+    const Game& world = q.pred.world_now[q.main];
+    const Player& op = world.p[q.opp];
+    const Dart& od = world.d[q.opp];
     const i64 dep = deadline(q, q.root_cell, p);
     q.urgent = dep < 0 || dep - q.o.t < 45;
     if (!q.urgent && d.st == D_GROUND && standable(q.gi, d.x, d.y, q.o.t)) {
@@ -3409,15 +3596,24 @@ struct SearchController {
     } else if (!q.urgent && op.alive && !op.unknown) {
       q.goal_x = op.x;
       q.goal_y = op.y;
+      if (d.st == D_HAND && od.st == D_GROUND) {
+        const Vec2 cutoff = RolloutEvaluator::pickup_cutoff(q.gi.cfg, op, od);
+        if (standable(q.gi, cutoff.x, cutoff.y, q.o.t)) {
+          q.goal_x = cutoff.x;
+          q.goal_y = cutoff.y;
+        }
+      }
       // Aim toward the catch point when doing so shortens the unarmed window.
       if ((d.st == D_BACK || d.st == D_CALL) && !wall_between(lm, p.x, p.y, d.x, d.y)) {
         q.goal_x = d.x;
         q.goal_y = d.y;
       }
     }
+    q.defending = dart_flying(od.st) || (q.pred.hidden_armed_threat && !q.o.p[q.opp].vis);
     q.pressing = op.alive && !op.unknown && d.st == D_HAND &&
-        (q.pred.stationary_streak >= 6 || q.enemy_dist > q.gi.cfg.range) &&
-        q.pred.world_now[q.main].d[q.opp].st == D_HAND;
+        (od.st != D_HAND || q.pred.stationary_streak >= 6 || q.enemy_dist > q.gi.cfg.range ||
+         (!q.defending && q.enemy_dist <= q.gi.cfg.range && q.enemy_dist >= 4800));
+
     q.forced_bridge = bridge_move(q, p, q.wave, q.guide);
     if (q.forced_bridge) return move(q.guide);
 
@@ -3426,10 +3622,10 @@ struct SearchController {
       const int* walk = &mi.dist_perm_walk[offset];
       q.hybrid = walk[q.root_cell] < 0;
       q.nav = q.hybrid ? &mi.dist_perm_hybrid[offset] : walk;
-    } else if (!q.bg.soft_stop()) {
+    } else if (TurnClock::can_start(q.bg)) {
       int gx = cell_index(q.goal_x), gy = cell_index(q.goal_y);
-      if (mi.snap_to_walkable_cell(q.wave, gx, gy, gx, gy)) {
-        mi.bfs_walk_dist(q.wave, gx, gy, route);
+      if (mi.snap_to_walkable_cell(q.wave, gx, gy, gx, gy) &&
+          walk_field_until(mi, q.wave, gy * mi.nx + gx, route, q.bg)) {
         q.nav = route;
         if (route[q.root_cell] < 0) {
           if (hybrid_route(q, gy * mi.nx + gx) && route[q.root_cell] >= 0) {
@@ -3468,14 +3664,21 @@ struct SearchController {
     const int path = q.nav ? q.nav[q.root_cell] : -1;
     const i64 travel = path >= 0 ? path * CELL / 10 : ilen(md.x - me.x, md.y - me.y);
     const bool guarded = op.alive && !op.unknown && ilen(op.x - md.x, op.y - md.y) <= cf.slash_reach;
-    const bool better_than_pickup = travel > 18 * cf.run_v || (q.nav && path < 0) || guarded;
-    return q.pred.recall_safe_in_w1 && better_than_pickup && (range >= limit || guarded || (q.nav && path < 0));
+    const int arrival = static_cast<int>(imin(OppPredictor::FUTURE_H, cf.recall_pre + 4));
+    const OppFuturePoint& intercept = q.pred.future_traj[q.main][arrival];
+    const i64 hit_r = cf.body_r + cf.dart_r;
+    const bool attack_lane = intercept.valid && intercept.alive && (cover || range >= limit) &&
+        point_seg_dist2(intercept.x, intercept.y, md.x, md.y, me.x, me.y) <= hit_r * hit_r;
+    const bool better_than_pickup = travel > 18 * cf.run_v || (q.nav && path < 0) || guarded || attack_lane;
+    return q.pred.recall_safe_in_w1 && better_than_pickup &&
+        (range >= limit || guarded || (q.nav && path < 0) || attack_lane);
   }
 
   static void prepare_phantoms(Turn& q) {
-    for (int h = 0; h < RAY_H && !q.bg.soft_stop(); ++h) {
+    for (int h = 0; h < RAY_H && TurnClock::can_start(q.bg); ++h) {
       ThreatFrame& frame = q.phantom[h];
       for (int i = 0; i < q.pred.n_phantoms; ++i) {
+        if ((i & 15) == 0 && q.bg.hard_stop()) return;
         const PhantomRay& p = q.pred.phantoms[i];
         RolloutEvaluator::Sweep ray{};
         if (!OppPredictor::phantom_seg_at_step(q.gi.cfg, p, q.o.t + h,
@@ -3533,6 +3736,18 @@ struct SearchController {
     const Player& player = p.game.p[q.me];
     Action chosen = step == 0 ? plan.start : (step < L1 ? plan.follow : follow);
     if (p.finished || !player.alive) return Action{};
+    if (step == plan.throw_at && player.st == S_FREE && p.game.d[q.me].st == D_HAND) return plan.launch;
+    if (step > plan.throw_at && plan.throw_at >= 0 && player.st == S_THROW &&
+        p.launch_step == plan.throw_at) return move({plan.launch.mx, plan.launch.my});
+    const Dart& dart = p.game.d[q.me];
+    if (plan.return_side && p.launch_step >= 0 && player.st == S_FREE &&
+        (dart.st == D_BACK || dart.st == D_CALL) && !q.forced_bridge) {
+      const Player& enemy = p.game.p[q.opp];
+      const Vec2 line = norm_move(enemy.x - dart.x, enemy.y - dart.y, UNIT);
+      const Vec2 axis = norm_move(-line.y * plan.return_side + line.x / 2,
+          line.x * plan.return_side + line.y / 2, UNIT);
+      return move(axis);
+    }
     if (step > 0 && plan.route_follow && chosen.act == A_NONE) {
       const int wave = q.mi.fallen_waves_at(q.gi.cfg, p.game.t);
       return route_action(q, player, wave);
@@ -3562,58 +3777,129 @@ struct SearchController {
     return ilen(p.vx, p.vy) <= g.cf.run_v / 3 && alignment >= 850LL * UNIT ? 0.90 : 0.75;
   }
 
+  static Action lateral_response(const Game& g, int me, int opp, Action natural, int side) {
+    const Config& cf = g.cf;
+    const Dart& dart = g.d[me];
+    const Player& p = g.p[opp];
+    Vec2 axis = dart.st == D_OUT ? norm_move(dart.vx, dart.vy, UNIT)
+        : norm_move(g.p[me].x - dart.x, g.p[me].y - dart.y, UNIT);
+    if (!axis.x && !axis.y) return natural;
+    const Vec2 next = extrapolate_dart(g, me, 4);
+    const i64 danger = cf.body_r + cf.dart_r + 2 * cf.run_v;
+    if (!seg_near_origin(dart.x - p.x, dart.y - p.y,
+        next.x - p.x - 2 * p.vx, next.y - p.y - 2 * p.vy, danger)) return natural;
+    const Vec2 ev{-axis.y * side, axis.x * side};
+    i64 dvx = rdiv(ev.x * cf.run_v, UNIT) - p.vx;
+    i64 dvy = rdiv(ev.y * cf.run_v, UNIT) - p.vy;
+    cap_len(dvx, dvy, cf.acc);
+    i64 x = p.x, y = p.y, vx = p.vx + dvx, vy = p.vy + dvy;
+    move_body(*g.live, cf.body_r, x, y, vx, vy);
+    if (cell_of_point(cf, *g.live, x, y, g.t) == C_PIT || (x == p.x && y == p.y)) return natural;
+    return move(ev);
+  }
+
+  static void counterthrow(const Turn& q, const Path& p, Action& a, bool late) {
+    const Game& g = p.game;
+    const Config& cf = g.cf;
+    const Player& op = g.p[q.opp];
+    const int first = late ? 2 : 0;
+    if (p.step < first || p.step > first + 2 || a.act != A_NONE || op.st != S_FREE ||
+        g.d[q.opp].st != D_HAND || op.unknown || !op.alive) return;
+    const i64 seen_t = imax(0LL, g.t - cf.delay);
+    const SelfFrame* frame = q.hist ? q.hist->at(seen_t) : nullptr;
+    const Player* seen = frame ? &frame->me :
+        (seen_t == q.o.t ? &q.o.me() : (cf.delay == 0 ? &g.p[q.me] : nullptr));
+    if (!seen || !seen->alive) return;
+    const Dart& seen_dart = frame ? frame->md : (seen_t == q.o.t ? q.o.my_dart() : g.d[q.me]);
+    const i64 gap = distance(op, *seen);
+    if (gap > cf.range || gap < cf.slash_reach || (seen->expose == 0 && gap > cf.see_r &&
+        !dart_flying(seen_dart.st) && seen_dart.st != D_RISE &&
+        cell_of_point(cf, g.M(), seen->x, seen->y, seen_t) == C_GRASS)) return;
+    const i64 speed = imax(1LL, imax(cf.dart_vmin, cf.dart_v - 2 * cf.dart_dec));
+    const i64 ticks = imin(16LL, g.t - seen_t + cf.throw_pre + gap / speed);
+    const int lead = late ? (q.pred.aim_lead_weights[2] >= q.pred.aim_lead_weights[0] ? 1000 : 0) :
+        static_cast<int>(500.0 * q.pred.aim_lead_weights[1] + 1000.0 * q.pred.aim_lead_weights[2]);
+    const i64 x = seen->x + rdiv(seen->vx * ticks * lead, UNIT);
+    const i64 y = seen->y + rdiv(seen->vy * ticks * lead, UNIT);
+    if (!wall_between(*g.live, op.x, op.y, x, y)) a = attack(a, A_THROW, {x - op.x, y - op.y});
+  }
+
   static void advance(Turn& q, Path& p, int world, const Plan& plan, const Action& follow,
-      int limit, bool finish, bool suppress_parry = false, bool extend_kick = false) {
+      int limit, bool finish, Response response = Response::Model, bool extend_kick = false) {
     Game& g = p.game;
     const Config& cf = q.gi.cfg;
     const Game& root = q.pred.world_now[world];
     const int me = q.me, opp = q.opp;
+    if (p.incomplete || p.finished) return;
+    if (q.bg.hard_stop()) {
+      p.incomplete = true;
+      return;
+    }
     while (!p.finished && (p.step < limit || (finish && (g.p[me].st == S_STUN ||
         (g.over && unstable(q, g)) || (extend_kick && p.kick_started && g.p[opp].st == S_STUN))))) {
-      if (q.bg.sim_steps >= q.bg.cap_hard || ((p.step & 3) == 0 &&
-          (q.bg.hard_stop() || q.bg.elapsed_cpu_100ns() >= 58000))) {
+      if (q.bg.sim_steps >= q.bg.cap_hard || TurnClock::wall_done(q.bg) ||
+          ((p.step & 3) == 0 && q.bg.hard_stop())) {
         p.incomplete = true;
         return;
       }
       q.mi.bind_live_map(cf, g);
       const Player old_me = g.p[me];
       const Player& op = g.p[opp];
-      const i64 old_kick_hits = old_me.kick_hits;
-      const i64 old_opp_blocks = op.n_block;
-      const i64 old_drop = old_me.n_drop;
-      const i64 old_opp_st = op.st;
-      const i64 old_opp_dead = !op.alive;
-      const i64 hit_count = g.d[me].hits;
-      const i64 old_opp_dart = g.d[opp].st;
+      const i64 old_opp_blocks = op.n_block, old_opp_st = op.st;
+      const bool old_opp_alive = op.alive;
+      const Dart enemy_dart = g.d[opp];
+      const Dart& thrown = g.d[me];
+      const i64 hit_count = thrown.hits, old_own_dart = thrown.st;
       Action acts[MAXP]{};
       if (p.step < limit && !(g.over && p.events.opp_dead)) {
         acts[me] = planned_move(q, p, plan, follow, true);
       }
-      if (old_me.st == S_FREE && g.d[me].st == D_HAND && acts[me].act == A_THROW) {
+      if (old_me.st == S_FREE && thrown.st == D_HAND && acts[me].act == A_THROW) {
         p.throw_issue = g.t;
-      } else if (old_me.st == S_FREE && g.d[me].st == D_GROUND && acts[me].act == A_RECALL) {
+        p.launch_step = p.step;
+      } else if (old_me.st == S_FREE && thrown.st == D_GROUND && acts[me].act == A_RECALL) {
         p.recall_issue = g.t;
       }
-      const i64 issue = g.d[me].st == D_CALL && p.recall_issue >= 0 ? p.recall_issue : p.throw_issue;
-      acts[opp] = q.pred.opp_policy(world, g, q.gi, q.mi, issue, true);
-      const Dart& thrown = g.d[me];
-      if (plan.start.act == A_THROW && op.st == S_FREE && cf.block &&
-          g.d[opp].st == D_HAND && dart_flying(thrown.st) && g.t >= p.throw_issue + cf.delay + 1 &&
-          ilen(thrown.x - op.x, thrown.y - op.y) <=
-              cf.slash_reach + imin(cf.slash_pre, 4LL) * imax(cf.dart_v, cf.ret_v)) {
-        const Action defensive = q.pred.opp_policy(W_AGGRO, g, q.gi, q.mi, issue, true);
-        if (defensive.act == A_MELEE) {
-          const Action natural = q.pred.opp_policy(W_AGGRO, g, q.gi, q.mi, issue, false);
-          const bool reactive = natural.act != A_MELEE || natural.ax != defensive.ax ||
-              natural.ay != defensive.ay;
-          if (reactive) {
-            p.p_parry = std::max(p.p_parry, parry_probability(g, me, opp));
-            if (!suppress_parry) acts[opp] = defensive;
-            else if (acts[opp].act == A_MELEE) {
-              acts[opp] = q.pred.opp_policy(W_STRAFE_L, g, q.gi, q.mi, issue, true);
+      const i64 issue = thrown.st == D_CALL && p.recall_issue >= 0 ? p.recall_issue : p.throw_issue;
+      acts[opp] = q.pred.opp_policy(world, g, q.gi, q.mi, issue, true, &q.bg);
+      const bool counter = response == Response::Counter || response == Response::CounterLate;
+      const bool trial = p.launch_step >= 0 || counter;
+      const bool reacts_now = trial && dart_flying(thrown.st) &&
+          g.t >= issue + cf.delay + 1 && op.st == S_FREE && op.alive && !op.unknown;
+      if (response == Response::Coast && !reacts_now && op.st == S_FREE &&
+          q.o.p[opp].vis && p.step <= H) {
+        const Vec2 motion{q.pred.smooth_vx, q.pred.smooth_vy};
+        const i64 pace = iclamp(rdiv(ilen(motion.x, motion.y) * UNIT, cf.run_v), 0LL, UNIT);
+        i64 vx = motion.x, vy = motion.y, x = op.x, y = op.y;
+        move_body(*g.live, cf.body_r, x, y, vx, vy);
+        if (cell_of_point(cf, *g.live, x, y, g.t) != C_PIT) {
+          acts[opp] = move(norm_move(motion.x, motion.y, pace));
+        }
+      }
+      if (reacts_now) {
+        const bool alternate = response == Response::Left || response == Response::Right;
+        const bool close = ilen(thrown.x - op.x, thrown.y - op.y) <=
+            cf.slash_reach + imin(cf.slash_pre, 4LL) * imax(cf.dart_v, cf.ret_v);
+        if (alternate && close) {
+          const Action natural = q.pred.opp_policy(world, g, q.gi, q.mi, issue, false, &q.bg);
+          // Preserve the world's normal movement when the dart misses this local threat tube.
+          acts[opp] = lateral_response(g, me, opp, natural, response == Response::Left ? 1 : -1);
+        } else if (close && cf.block && enemy_dart.st == D_HAND) {
+          const Action defensive = world == W_AGGRO ? acts[opp] :
+              q.pred.opp_policy(W_AGGRO, g, q.gi, q.mi, issue, true, &q.bg);
+          if (defensive.act == A_MELEE) {
+            const Action natural = q.pred.opp_policy(W_AGGRO, g, q.gi, q.mi, issue, false, &q.bg);
+            if (natural.act != A_MELEE || natural.ax != defensive.ax || natural.ay != defensive.ay) {
+              p.p_parry = std::max(p.p_parry, parry_probability(g, me, opp));
+              acts[opp] = defensive;
             }
           }
         }
+      }
+      if (counter) counterthrow(q, p, acts[opp], response == Response::CounterLate);
+      if ((reacts_now || (cf.slash_pre > 16 && dart_flying(thrown.st))) && q.bg.hard_stop()) {
+        p.incomplete = true;
+        return;
       }
       g.over = false;
       g.step(acts);
@@ -3623,15 +3909,26 @@ struct SearchController {
       const Player& now = g.p[me];
       const Player& enemy = g.p[opp];
       const Dart& od = g.d[opp];
-      p.events.n_block = static_cast<int>(now.n_block - root.p[me].n_block);
+      const int blocks = static_cast<int>(now.n_block - root.p[me].n_block);
+      if (blocks > p.events.n_block) {
+        p.disarmed_at = od.st == D_GROUND ? Vec2{od.x, od.y} : Vec2{enemy_dart.x, enemy_dart.y};
+        p.disarm_step = p.step;
+      }
+      p.events.n_block = blocks;
       p.events.n_clash = static_cast<int>(now.n_clash - root.p[me].n_clash);
       p.events.n_drop = static_cast<int>(now.n_drop - root.p[me].n_drop);
-      if (now.kick_hits > old_kick_hits) {
+      if (now.kick_hits > old_me.kick_hits) {
         p.kick_started = true;
-        p.kick_interrupt = p.kick_interrupt || old_opp_st == S_RECALL || old_opp_st == S_THROW;
+        const bool cancelled = (old_opp_st == S_RECALL && od.st == D_GROUND) ||
+            (old_opp_st == S_THROW && od.st == D_HAND);
+        p.kick_interrupt = p.kick_interrupt || cancelled;
       }
-      if (!enemy.alive && !old_opp_dead && g.d[me].hits > hit_count) p.hit = true;
-      if (now.n_drop > old_drop && enemy.n_block == old_opp_blocks) p.wall_drop = true;
+      if (!enemy.alive && old_opp_alive && g.d[me].hits > hit_count) {
+        p.hit = true;
+        p.early_hit = g.t - 1 < issue + cf.delay + 1;
+        p.return_hit = old_own_dart == D_BACK || old_own_dart == D_CALL;
+      }
+      if (now.n_drop > old_me.n_drop && enemy.n_block == old_opp_blocks) p.wall_drop = true;
       if (!p.events.me_dead && !now.alive) {
         p.events.me_dead = true;
         p.events.dead_step = p.step;
@@ -3642,11 +3939,18 @@ struct SearchController {
       }
       if (now.alive && enemy.alive) {
         p.danger -= RolloutEvaluator::proximity(cf, now, od);
-        const int tick = static_cast<int>(g.t - q.o.t - 1);
-        if (tick >= 0 && tick < RAY_H && !dart_flying(old_opp_dart)) {
+        const int tick = p.step - 1;
+        if (tick < RAY_H && !dart_flying(enemy_dart.st)) {
           const ThreatFrame& frame = q.phantom[tick];
+          const double uncertain_dart_cost = now.st == S_DASH || now.st == S_THROW || now.st == S_THROWN
+              ? 1.75 : 1.25;
           for (int i = 0; i < frame.count; ++i) {
-            p.danger += RolloutEvaluator::phantom_cost(cf, old_me, now, frame.rays[i]);
+            if ((i & 31) == 31 && TurnClock::wall_done(q.bg)) {
+              p.incomplete = true;
+              return;
+            }
+            p.danger += uncertain_dart_cost *
+                RolloutEvaluator::phantom_cost(cf, old_me, now, frame.rays[i]);
           }
         }
       }
@@ -3677,15 +3981,12 @@ struct SearchController {
     return result;
   }
 
-  static double combined(const Turn& q, const Path& main, const Path& threat) {
-    return value(q, main, q.main) + q.pred.w_aggro * value(q, threat, W_AGGRO);
-  }
-
   static bool can_land_dash(const Turn& q, const Action& a) {
     const Config& cf = q.gi.cfg;
     const Player& me = q.o.me();
     i64 x = me.x, y = me.y, vx = me.vx, vy = me.vy;
     for (i64 h = 0; h < cf.dash_pre + cf.dash_t; ++h) {
+      if ((h & 15) == 15 && q.bg.hard_stop()) return false;
       const i64 t = q.o.t + h;
       const Map& map = *q.mi.wave_maps[q.mi.fallen_waves_at(cf, t)];
       if (h < cf.dash_pre) {
@@ -3726,6 +4027,7 @@ struct SearchController {
     add(fallback, move({fallback.mx, fallback.my}));
     candidates[0].plan.route_follow = q.nav != nullptr || q.forced_bridge;
     add(Action{}, Action{});
+    if (q.committed_windup && !q.forced_bridge) add(q.windup_move, q.windup_move);
     if (q.forced_bridge) {
       const Map& map = *q.mi.wave_maps[q.wave];
       // On the narrow centerline, only compare stopping if an actual dart threatens.
@@ -3737,13 +4039,27 @@ struct SearchController {
     const bool may_move = me.st == S_FREE || me.st == S_THROW || me.st == S_THROWN || me.st == S_RECALL;
     if (may_move) {
       for (const Vec2& v : q.dirs.d16) add(move(v), move(v));
+      if (md.st == D_BACK || md.st == D_CALL) {
+        const OppFuturePoint& ahead = q.pred.future_traj[q.main][5];
+        const Player& enemy = main.p[q.opp];
+        const i64 x = ahead.valid && ahead.alive ? ahead.x : enemy.x;
+        const i64 y = ahead.valid && ahead.alive ? ahead.y : enemy.y;
+        const Vec2 sweep = norm_move(2 * x - md.x - me.x, 2 * y - md.y - me.y, UNIT);
+        add(move(sweep), move(sweep));
+        if (q.pull_side != 0) {
+          const Vec2 line = norm_move(x - md.x, y - md.y, UNIT);
+          const Vec2 orbit = norm_move(-line.y * q.pull_side + line.x / 2,
+              line.x * q.pull_side + line.y / 2, UNIT);
+          add(move(orbit), move(orbit));
+        }
+      }
       const Vec2 direct = norm_move(q.goal_x - me.x, q.goal_y - me.y, UNIT);
       add(move(direct), move(direct));
     }
     if (dash_allowed(q, me, q.root_cell)) {
       int ndash = fallback.act == A_DASH ? 1 : 0;
       auto add_dash = [&](Vec2 direction) {
-        if (ndash >= 12 || q.bg.soft_stop() || (!direction.x && !direction.y)) return;
+        if (ndash >= 12 || !TurnClock::can_start(q.bg) || (!direction.x && !direction.y)) return;
         const Action a = attack(move(direction), A_DASH, direction);
         if (!can_land_dash(q, a)) return;
         const int before = n;
@@ -3808,11 +4124,7 @@ struct SearchController {
 
   double disarm_advantage(Turn& q, const Path& path) {
     const Game& g = path.game;
-    const Game& root = q.pred.world_now[q.main];
-    const Dart& od = g.d[q.opp];
-    const Dart& incoming = root.d[q.opp];
-    const i64 x = od.st == D_GROUND ? od.x : incoming.x;
-    const i64 y = od.st == D_GROUND ? od.y : incoming.y;
+    const i64 x = path.disarmed_at.x, y = path.disarmed_at.y;
     const Player& me = g.p[q.me], &op = g.p[q.opp];
     const int wave = q.mi.fallen_waves_at(q.gi.cfg, g.t);
     const Map& map = *q.mi.wave_maps[wave];
@@ -3820,142 +4132,256 @@ struct SearchController {
       return ilen(x - op.x, y - op.y) - ilen(x - me.x, y - me.y);
     }
     int gx = cell_index(x), gy = cell_index(y);
-    if (q.bg.soft_stop() || !q.mi.snap_to_walkable_cell(wave, gx, gy, gx, gy)) return 0.0;
-    int field[MapIntel::MAXC];
-    q.mi.bfs_walk_dist(wave, gx, gy, field);
-    const int my_cost = field[RolloutEvaluator::cell_id(q.mi, me.x, me.y)];
-    const int op_cost = field[RolloutEvaluator::cell_id(q.mi, op.x, op.y)];
-    if (my_cost < 0) return -2500.0;
+    if (!TurnClock::can_start(q.bg) || !q.mi.snap_to_walkable_cell(wave, gx, gy, gx, gy)) return 0.0;
+    const int goal = gy * q.mi.nx + gx;
+    if (disarm_wave != wave || disarm_goal != goal) {
+      disarm_wave = -1;
+      if (!walk_field_until(q.mi, wave, goal, disarm_field, q.bg)) return 0.0;
+      disarm_wave = wave;
+      disarm_goal = goal;
+    }
+    const int my_cost = disarm_field[RolloutEvaluator::cell_id(q.mi, me.x, me.y)];
+    const int op_cost = disarm_field[RolloutEvaluator::cell_id(q.mi, op.x, op.y)];
+    if (my_cost < 0) return op_cost < 0 ? 0.0 : -2500.0;
     if (op_cost < 0) return 2500.0;
     return static_cast<double>((op_cost - my_cost) * CELL) / 10;
   }
 
-  Action movement_search(Turn& q, Action fallback, double& best_score) {
-    const int a1_start = q.bg.sim_steps;
+  double movement_bonus(Turn& q, const Candidate& c, const Path& main, const Path& threat,
+      double best) {
+    double bonus = -strafe_penalty(q, c.plan.start);
+    const bool survive = !main.events.me_dead && !threat.events.me_dead;
+    const bool moving = c.plan.start.mx || c.plan.start.my;
+    if (survive && q.pressing && c.plan.route_follow && moving) bonus += 125.0;
+    if (q.forced_bridge && !moving) bonus -= 240.0;
+    if (survive && q.committed_windup && !q.defending && c.plan.start.act == A_NONE &&
+        c.plan.start.mx == q.windup_move.mx && c.plan.start.my == q.windup_move.my) bonus += 85.0;
+    if (survive && c.plan.start.act == A_RECALL) bonus += 390.0 * q.mi.prof.recall_wall_bonus;
+    if (c.plan.start.act != A_MELEE && c.plan.timed_melee < 0) return bonus;
+    if (main.events.n_block > 0) {
+      const double advantage = disarm_advantage(q, main);
+      const Dart& enemy_dart = main.game.d[q.opp];
+      if (advantage >= 1500) bonus += (910.0 + 0.10 * advantage) * q.mi.prof.parry_disarm_mul;
+      else if (advantage < -500 && best > -10000.0 && !main.events.opp_dead) bonus -= 900.0;
+      else if (enemy_dart.st == D_GROUND) bonus += 220.0;
+    } else if (!main.events.opp_dead) {
+      bonus -= 115.0;
+    }
+    return bonus;
+  }
+
+  static double movement_values(const Turn& q, const Path* paths, bool use_second) {
+    const double main = value(q, paths[0], q.main);
+    double result = main + q.pred.w_aggro * value(q, paths[1], W_AGGRO);
+    if (use_second) {
+      const double* w = q.pred.world_w[q.pred.cur_ctx];
+      const double blend = w[q.second] / std::max(1e-9, w[q.main] + w[q.second]);
+      result += blend * (value(q, paths[2], q.second) - main);
+    }
+    return result;
+  }
+
+  void screen_movement(Turn& q, Action fallback, MovementBeam& beam) {
+    const int start = q.bg.sim_steps;
     const int n = build_movement(q, fallback);
     const int worlds[2] = {q.main, W_AGGRO};
-    int top[MAX_BEAM]{}, count = 0;
-    Action best = fallback;
-    for (int i = 0; i < n && !q.bg.soft_stop() && !q.bg.hard_stop(); ++i) {
+    beam.best = beam.deeper = fallback;
+    for (int i = 0; i < n && TurnClock::can_start(q.bg); ++i) {
       Candidate& c = candidates[i];
+      c.refined = -1e18;
+      c.next_turn = c.next_deep = 0;
+      c.second_ready = false;
       Path finals[2];
       for (int j = 0; j < 2; ++j) {
+        const Response style = j == 1 ? Response::Counter : Response::Model;
         c.snap4[j] = root_path(q, worlds[j]);
-        advance(q, c.snap4[j], worlds[j], c.plan, c.plan.follow, L1, false);
+        advance(q, c.snap4[j], worlds[j], c.plan, c.plan.follow, L1, false, style);
         finals[j] = c.snap4[j];
-        advance(q, finals[j], worlds[j], c.plan, c.plan.follow, H, true);
+        advance(q, finals[j], worlds[j], c.plan, c.plan.follow, H, true, style);
       }
       if (finals[0].incomplete || finals[1].incomplete) break;
-      c.score = combined(q, finals[0], finals[1]) - strafe_penalty(q, c.plan.start);
-      if (q.pressing && i == 0 && !finals[0].events.me_dead && !finals[1].events.me_dead &&
-          (c.plan.start.mx || c.plan.start.my)) c.score += 125.0;
-      if (q.forced_bridge && c.plan.start.mx == 0 && c.plan.start.my == 0) c.score -= 240.0;
-      if (c.plan.start.act == A_RECALL && !finals[0].events.me_dead && !finals[1].events.me_dead) {
-        c.score += 370.0 * q.mi.prof.recall_wall_bonus;
+      c.score = movement_values(q, finals, false) +
+          movement_bonus(q, c, finals[0], finals[1], beam.score);
+      if (c.score > beam.score) {
+        beam.score = c.score;
+        beam.best = c.plan.start;
       }
-      if (c.plan.start.act == A_MELEE || c.plan.timed_melee >= 0) {
-        if (finals[0].events.n_block > 0) {
-          const double adv = disarm_advantage(q, finals[0]);
-          if (adv >= 1500) c.score += 500.0 * q.mi.prof.parry_disarm_mul;
-          else if (adv < -500 && best_score > -10000.0 && !finals[0].events.opp_dead) c.score -= 900.0;
-          else c.score += 85.0;
-        } else if (!finals[0].events.opp_dead) {
-          c.score -= 100.0;
-        }
-      }
-      if (c.score > best_score) {
-        best_score = c.score;
-        best = c.plan.start;
-      }
-      int pos = count;
-      while (pos > 0 && c.score > candidates[top[pos - 1]].score) --pos;
+      int pos = beam.count;
+      while (pos > 0 && c.score > candidates[beam.top[pos - 1]].score) --pos;
       if (pos < MAX_BEAM) {
-        if (count < MAX_BEAM) ++count;
-        for (int k = count - 1; k > pos; --k) top[k] = top[k - 1];
-        top[pos] = i;
+        if (beam.count < MAX_BEAM) ++beam.count;
+        for (int k = beam.count - 1; k > pos; --k) beam.top[k] = beam.top[k - 1];
+        beam.top[pos] = i;
       }
     }
-    last_a1_sim = q.bg.sim_steps - a1_start;
-    if (q.forced_bridge || q.bg.soft_stop()) return best;
-    const int a2_start = q.bg.sim_steps;
-
-    const i64 t0 = q.bg.elapsed_cpu_100ns();
-    const bool trim = t0 > 35000;
-    double best_extension = -1e18;
-    Action refined = best;
-    const double w1 = q.pred.world_w[q.pred.cur_ctx][q.main];
-    const double w2 = q.pred.world_w[q.pred.cur_ctx][q.second];
-    const double blend = w2 / std::max(1e-9, w1 + w2);
-    const Dart& my_dart = q.o.my_dart();
-    // Let Stage B use the remaining soft budget on frames with a plausible attack.
-    const bool combat = q.enemy_dist <= q.gi.cfg.range + 2 * q.gi.cfg.run_v &&
-        (my_dart.st == D_HAND || q.enemy_dist <= q.gi.cfg.kick_reach + 3 * q.gi.cfg.run_v);
-    const i64 a2_cutoff = combat ? 32000 : q.bg.cpu_soft_100ns;
-    for (int rank = 0; rank < count && rank < (trim ? 4 : MAX_BEAM); ++rank) {
-      if (q.bg.soft_stop() || q.bg.elapsed_cpu_100ns() >= a2_cutoff) break;
-      const Candidate& c = candidates[top[rank]];
-      Path secondary = root_path(q, q.second);
-      advance(q, secondary, q.second, c.plan, c.plan.follow, L1, false);
-      const bool melee_cancel = q.gi.cfg.dash_slash && c.snap4[0].game.dash_moving(c.snap4[0].game.p[q.me]);
-      for (int d = -1; d < (trim ? 6 : 8) + static_cast<int>(melee_cancel); ++d) {
-        if (q.bg.soft_stop() || q.bg.elapsed_cpu_100ns() >= a2_cutoff) break;
-        const int ndir = trim ? 6 : 8;
-        Action follow = c.plan.start.act == A_RECALL ? Action{} :
-            (d < 0 ? c.plan.follow : move(trim && d < ndir ? q.dirs.d12[2 * d] : q.dirs.d8[d % 8]));
-        if (d == ndir && melee_cancel) {
-          const Game& g = c.snap4[0].game;
-          follow = attack(c.plan.follow, A_MELEE,
-              {g.p[q.opp].x - g.p[q.me].x, g.p[q.opp].y - g.p[q.me].y});
-        }
-        if (c.plan.start.act == A_RECALL && d >= 0) break;
-        Path p0 = c.snap4[0], p7 = c.snap4[1], p1 = secondary;
-        Plan extension = c.plan;
-        if (d >= 0) extension.route_follow = false;
-        advance(q, p0, q.main, extension, follow, H, true);
-        advance(q, p7, W_AGGRO, extension, follow, H, true);
-        advance(q, p1, q.second, extension, follow, H, true);
-        if (p0.incomplete || p7.incomplete || p1.incomplete) break;
-        const double base = value(q, p0, q.main);
-        double score = combined(q, p0, p7) + blend * (value(q, p1, q.second) - base) -
-            strafe_penalty(q, c.plan.start);
-        if (q.pressing && c.plan.route_follow && !p0.events.me_dead && !p7.events.me_dead &&
-            (c.plan.start.mx || c.plan.start.my)) score += 125.0;
-        if (c.plan.start.act == A_RECALL && !p0.events.me_dead && !p7.events.me_dead && !p1.events.me_dead) {
-          score += 370.0 * q.mi.prof.recall_wall_bonus;
-        }
-        if (c.plan.start.act == A_MELEE || c.plan.timed_melee >= 0) {
-          if (p0.events.n_block > 0) {
-            const double adv = disarm_advantage(q, p0);
-            score += adv >= 1500 ? 500.0 * q.mi.prof.parry_disarm_mul : (adv < -500 ? -900.0 : 85.0);
-          } else if (!p0.events.opp_dead) score -= 100.0;
-        }
-        if (score > best_extension) {
-          best_extension = score;
-          refined = c.plan.start;
-        }
-      }
-    }
-    last_a2_sim = q.bg.sim_steps - a2_start;
-    if (best_extension > -1e17) {
-      best_score = best_extension;
-      return refined;
-    }
-    return best;
+    last_a1_sim = q.bg.sim_steps - start;
   }
+
+  static bool within_phase(const Turn& q, i64 deadline) {
+    return TurnClock::within(q.bg, deadline);
+  }
+
+  void refine_movement(Turn& q, MovementBeam& beam, i64 time_limit) {
+    const int start = q.bg.sim_steps;
+    const int worlds[3] = {q.main, W_AGGRO, q.second};
+    for (int sweep = 0; sweep < 14 && within_phase(q, time_limit); ++sweep) {
+      bool advanced = false;
+      for (int rank = 0; rank < beam.count && within_phase(q, time_limit); ++rank) {
+        Candidate& c = candidates[beam.top[rank]];
+        const Game& at4 = c.snap4[0].game;
+        const bool cancel = q.gi.cfg.dash_slash && at4.dash_moving(at4.p[q.me]);
+        const int n_turns = c.plan.start.act == A_RECALL || q.forced_bridge ? 1 : 13 + cancel;
+        if (c.next_turn >= n_turns) continue;
+        if (!c.second_ready) {
+          c.snap4[2] = root_path(q, q.second);
+          advance(q, c.snap4[2], q.second, c.plan, c.plan.follow, L1, false);
+          c.second_ready = !c.snap4[2].incomplete;
+          if (!c.second_ready) break;
+        }
+
+        const int turn = c.next_turn++;
+        Plan extension = c.plan;
+        Action follow = c.plan.follow;
+        if (turn > 0 && turn <= 12) {
+          follow = move(q.dirs.d12[turn - 1]);
+          extension.route_follow = false;
+        } else if (turn > 12) {
+          follow = attack(follow, A_MELEE,
+              {at4.p[q.opp].x - at4.p[q.me].x, at4.p[q.opp].y - at4.p[q.me].y});
+          extension.route_follow = false;
+        }
+        Path paths[3];
+        bool complete = true;
+        for (int w = 0; w < 3; ++w) {
+          paths[w] = c.snap4[w];
+          const Response style = w == 1 ? Response::Counter : Response::Model;
+          advance(q, paths[w], worlds[w], extension, follow, H, true, style);
+          if (paths[w].incomplete) { complete = false; break; }
+        }
+        if (!complete) break;
+        advanced = true;
+        const double score = movement_values(q, paths, true) +
+            movement_bonus(q, c, paths[0], paths[1], beam.score);
+        if (score > c.refined) {
+          c.refined = score;
+          c.follow14 = move({follow.mx, follow.my});
+          for (int w = 0; w < 3; ++w) c.snap14[w] = paths[w];
+          c.next_deep = 0;
+        }
+      }
+      if (!advanced) break;
+    }
+    last_a2_sim += q.bg.sim_steps - start;
+  }
+
+  static void best_movement(const MovementBeam& beam, const Candidate* all, Action& action, double& score) {
+    action = beam.best;
+    score = beam.score;
+    double refined = -1e18;
+    for (int i = 0; i < beam.count; ++i) {
+      const Candidate& c = all[beam.top[i]];
+      if (c.refined > refined) {
+        refined = c.refined;
+        action = c.plan.start;
+      }
+    }
+    if (refined > -1e17) score = refined;
+    if (beam.deep_score > -1e17) {
+      const double allowance = (score > 30000.0) ? 0.0 : 220.0;
+      if (beam.deep_score + allowance >= score) {
+        action = beam.deeper;
+        score = beam.deep_score;
+      }
+    }
+  }
+
+  void deepen_movement(Turn& q, MovementBeam& beam, i64 time_limit) {
+    const int start = q.bg.sim_steps;
+    const int worlds[3] = {q.main, W_AGGRO, q.second};
+    const Config& cf = q.gi.cfg;
+    const int future_branches = q.forced_bridge ? 3 : 15;
+    for (int sweep = 0; sweep < future_branches && within_phase(q, time_limit); ++sweep) {
+      bool advanced = false;
+      for (int rank = 0; rank < beam.count && within_phase(q, time_limit); ++rank) {
+        Candidate& c = candidates[beam.top[rank]];
+        if (c.refined <= -1e17 || c.next_deep >= future_branches) continue;
+        const Game& root = c.snap14[0].game;
+        const Player& me = root.p[q.me], &op = root.p[q.opp];
+        if (!me.alive || !op.alive || root.t >= cf.steps) {
+          c.next_deep = future_branches;
+          continue;
+        }
+        const int branch = c.next_deep++;
+        Plan tail{};
+        Action follow = c.follow14;
+        if (branch == 1) {
+          tail.route_follow = true;
+        } else if (branch == 2) {
+          const Vec2 toward = norm_move(op.x - me.x, op.y - me.y, UNIT);
+          follow = move(toward);
+          if (me.st == S_FREE && root.d[q.me].st == D_HAND && !op.unknown &&
+              distance(me, op) <= cf.range && cf.throw_pre < DEEP_H - H) {
+            const OppFuturePoint& intercept = q.pred.future_traj[q.main][H + 5];
+            const i64 dx = intercept.valid && intercept.alive ? intercept.x - me.x : op.x - me.x;
+            const i64 dy = intercept.valid && intercept.alive ? intercept.y - me.y : op.y - me.y;
+            tail.throw_at = c.snap14[0].step;
+            tail.launch = attack(follow, A_THROW, {dx, dy});
+          }
+        } else if (branch >= 3) {
+          follow = move(q.dirs.d12[branch - 3]);
+        }
+        Path paths[3];
+        bool complete = true;
+        for (int w = 0; w < 3; ++w) {
+          paths[w] = c.snap14[w];
+          const Response style = w == 1 ? Response::Counter : Response::Model;
+          advance(q, paths[w], worlds[w], tail, follow, DEEP_H, true, style);
+          if (paths[w].incomplete) { complete = false; break; }
+        }
+        if (!complete) break;
+        advanced = true;
+        const double terminal = movement_values(q, paths, true) +
+            movement_bonus(q, c, paths[0], paths[1], beam.score);
+        double score = 0.70 * c.refined + 0.30 * terminal;
+        if (paths[0].events.me_dead || paths[1].events.me_dead) score = std::min(score, terminal);
+        if (score > beam.deep_score) {
+          beam.deep_score = score;
+          beam.deeper = c.plan.start;
+        }
+      }
+      if (!advanced) break;
+    }
+    last_deep_sim += q.bg.sim_steps - start;
+  }
+
+  static constexpr int MAX_FAN = 37, MAX_LANES = 9, MAX_SHOTS = MAX_FAN + (MAX_LANES - 1) * 18;
+
+  struct ShotLane {
+    Action approach{};
+    Action launch{};
+    Vec2 origin{};
+    int delay = 0;
+    int return_side = 0;
+  };
 
   struct Aim {
     i64 angle = 0;
-    Action move{};
-    double rank = -1.0;
+    int lane = 0;
+    double rank = 0.0;
   };
 
-  static Vec2 predicted_throw_origin(const Turn& q, const Action& walk) {
+  static Vec2 predicted_throw_origin(const Turn& q, const ShotLane& lane) {
     const Config& cf = q.gi.cfg;
     const Player& p = q.o.me();
     i64 x = p.x, y = p.y, vx = p.vx, vy = p.vy;
-    const i64 speed = cf.run_v * cf.throw_move / 100;
-    const Vec2 target = norm_move(walk.mx, walk.my, speed);
-    for (i64 h = 0; h < cf.throw_pre; ++h) {
+    for (i64 h = 0; h < lane.delay + cf.throw_pre; ++h) {
+      const Action& a = h < lane.delay ? lane.approach : lane.launch;
+      i64 speed = h < lane.delay ? cf.run_v : cf.run_v * cf.throw_move / 100;
+      if (h < lane.delay && p.st != S_FREE && h < p.timer) {
+        speed = p.st == S_THROWN ? cf.run_v * cf.throw_move / 100 : 0;
+      }
+      const Vec2 target = norm_move(a.mx, a.my,
+          rdiv(speed * imin(UNIT, ilen(a.mx, a.my)), UNIT));
       i64 dvx = target.x - vx, dvy = target.y - vy;
       cap_len(dvx, dvy, cf.acc);
       vx += dvx;
@@ -3966,203 +4392,361 @@ struct SearchController {
     return {x, y};
   }
 
-  static int build_aim_fan(const Turn& q, Vec2 origin, i64* angles) {
+  static int build_aim_fan(const Turn& q, const ShotLane& lane, i64* angles, int capacity) {
     const Config& cf = q.gi.cfg;
+    const Vec2 origin = lane.origin;
     const double* weights = q.pred.world_w[q.pred.cur_ctx];
     const Player& op = q.pred.world_now[q.main].p[q.opp];
     int n = 0;
     auto add = [&](i64 angle) {
-      if (n >= 16) return;
+      if (n >= capacity) return;
       angle = norm_angle(angle);
       for (int i = 0; i < n; ++i) {
-        const i64 delta = iabs(angle - angles[i]);
-        if (imin(delta, FULL - delta) < 100) return;
+        if (iabs(OppPredictor::angle_diff_cdeg(angle, angles[i])) < 90) return;
       }
       angles[n++] = angle;
     };
     const i64 direct = iatan2(op.y - origin.y, op.x - origin.x);
-    add(direct);
+    const i64 first = lane.delay + cf.throw_pre;
+    const i64 earliest_reaction = lane.delay + cf.delay + 1;
+    const i64 hit_r = cf.body_r + cf.dart_r;
+    const i64 observed_distance = ilen(op.x - origin.x, op.y - origin.y);
+    const i64 flight = rdiv(observed_distance, imax(1LL, imax(cf.dart_vmin, cf.dart_v - 2 * cf.dart_dec)));
+    const i64 lead_h = iclamp(first + flight, 1LL, static_cast<i64>(OppPredictor::FUTURE_H));
     double sum_x = 0.0, sum_y = 0.0, sum_w = 0.0;
-    for (int w = 0; w < W_PROB_N; ++w) {
-      Dart d{};
-      d.st = D_OUT;
-      d.left = cf.range;
-      i64 flown = 0;
-      for (i64 h = cf.throw_pre; h < THROW_H && d.left > 0; ++h) {
-        const i64 length = imin(d.left, dart_step_len(cf, d));
-        const OppFuturePoint& point = q.pred.future_traj[w][h + 1];
-        if (!point.valid || !point.alive) break;
-        const i64 dx = point.x - origin.x, dy = point.y - origin.y;
-        const i64 r = ilen(dx, dy);
-        if (r <= flown + length + cf.body_r + cf.dart_r) {
-          add(iatan2(dy, dx));
-          sum_x += weights[w] * dx;
-          sum_y += weights[w] * dy;
-          sum_w += weights[w];
-          break;
-        }
-        flown += length;
-        d.left -= length;
-        ++d.age;
+    i64 left = cf.range;
+    i64 from = 0;
+    bool seen[W_PROB_N]{};
+    i64 edge_angles[2 * W_PROB_N]{};
+    int edge_count = 0;
+    add(direct);
+    // Include the measured pace and a braking hypothesis alongside full-speed worlds.
+    add(iatan2(op.y - origin.y + q.pred.smooth_vy * lead_h,
+        op.x - origin.x + q.pred.smooth_vx * lead_h));
+    add(iatan2(op.y - origin.y + q.pred.smooth_vy * lead_h / 2,
+        op.x - origin.x + q.pred.smooth_vx * lead_h / 2));
+    Dart d{};
+    d.st = D_OUT;
+    for (i64 h = first; h < OppPredictor::FUTURE_H && left > 0; ++h) {
+      const i64 step = imin(left, dart_step_len(cf, d));
+      const i64 to = from + step;
+      for (int w = 0; w < W_PROB_N; ++w) {
+        if (seen[w]) continue;
+        const OppFuturePoint& a = q.pred.future_traj[w][h];
+        const OppFuturePoint& b = q.pred.future_traj[w][h + 1];
+        if (!a.valid || !b.valid || !b.alive) continue;
+        const i64 range = ilen(b.x - origin.x, b.y - origin.y);
+        if (range > to + hit_r || range < from - hit_r) continue;
+        const i64 fraction = iclamp(rdiv((range - from) * UNIT, imax(1LL, step)), 0LL, UNIT);
+        const i64 x = a.x + rdiv((b.x - a.x) * fraction, UNIT) - origin.x;
+        const i64 y = a.y + rdiv((b.y - a.y) * fraction, UNIT) - origin.y;
+        add(iatan2(y, x));
+        const Vec2 normal = norm_move(-y, x, UNIT);
+        const i64 dodge = h >= earliest_reaction && b.st == S_FREE
+            ? imin(4 * cf.run_v, (h - earliest_reaction + 1) * cf.run_v) : hit_r / 2;
+        edge_angles[edge_count++] = iatan2(y + rdiv(normal.y * dodge, UNIT),
+            x + rdiv(normal.x * dodge, UNIT));
+        edge_angles[edge_count++] = iatan2(y - rdiv(normal.y * dodge, UNIT),
+            x - rdiv(normal.x * dodge, UNIT));
+        const double priority = weights[w] * (h < earliest_reaction ? 1.25 : 1.0);
+        sum_x += priority * x;
+        sum_y += priority * y;
+        sum_w += priority;
+        seen[w] = true;
       }
+      left -= step;
+      from = to;
+      ++d.age;
     }
     const i64 center = sum_w > 0.0 ? iatan2(static_cast<i64>(sum_y / sum_w),
         static_cast<i64>(sum_x / sum_w)) : direct;
     add(center);
-    for (const i64 offset : {600LL, 1200LL, 1800LL}) {
+    for (int i = 0; i < edge_count; i += 2) {
+      const int side = q.left_share >= 0.5 ? 0 : 1;
+      add(edge_angles[i + side]);
+      add(edge_angles[i + 1 - side]);
+    }
+    for (const i64 offset : {300LL, 600LL, 900LL, 1200LL, 1800LL, 2400LL}) {
       add(center + offset);
       add(center - offset);
     }
-    for (i64 offset = 300; n < 16 && offset <= 3300; offset += 300) {
+    for (i64 offset = 180; n < capacity && offset <= 8100; offset += 180) {
       add(direct + offset);
       add(direct - offset);
     }
     return n;
   }
 
-  static double analytical_cover(const Turn& q, const Aim& aim, Vec2 start) {
+  static double analytical_cover(const Turn& q, const ShotLane& lane, i64 angle) {
     const Config& cf = q.gi.cfg;
-    const Vec2 unit{Game::icos_face(aim.angle), Game::isin_face(aim.angle)};
+    const Vec2 unit{Game::icos_face(angle), Game::isin_face(angle)};
     const double* weights = q.pred.world_w[q.pred.cur_ctx];
-    bool hit[W_PROB_N]{};
+    double best[W_PROB_N]{};
     Dart d{};
     d.st = D_OUT;
     d.left = cf.range;
-    i64 x = start.x, y = start.y;
-    double rank = 0.0;
-    const i64 radius = cf.body_r + cf.dart_r;
-    for (i64 h = cf.throw_pre; h < THROW_H && d.left > 0; ++h) {
+    i64 x = lane.origin.x, y = lane.origin.y;
+    const i64 begin = lane.delay + cf.throw_pre;
+    const i64 hit = cf.body_r + cf.dart_r;
+    const i64 near = hit + 2 * cf.run_v;
+    bool clipped = false;
+    for (i64 h = begin; h < OppPredictor::FUTURE_H && d.left > 0; ++h) {
+      if ((h & 7) == 0 && q.bg.hard_stop()) break;
       const i64 length = imin(d.left, dart_step_len(cf, d));
       i64 ex = x + rdiv(unit.x * length, UNIT), ey = y + rdiv(unit.y * length, UNIT);
       const int wave = q.mi.fallen_waves_at(cf, q.o.t + h);
       i64 hx = 0, hy = 0;
-      const bool wall = seg_wall(*q.mi.wave_maps[wave], x, y, ex, ey, hx, hy);
-      if (wall) {
-        ex = hx;
-        ey = hy;
-      }
+      clipped = seg_wall(*q.mi.wave_maps[wave], x, y, ex, ey, hx, hy);
+      if (clipped) { ex = hx; ey = hy; }
+      const bool early = h < lane.delay + cf.delay + 1;
       for (int w = 0; w < W_PROB_N; ++w) {
-        if (hit[w]) continue;
+        if (best[w] >= 1.55) continue;
         const OppFuturePoint& a = q.pred.future_traj[w][h];
         const OppFuturePoint& b = q.pred.future_traj[w][h + 1];
         if (!a.valid || !b.valid || !b.alive) continue;
-        if (seg_near_origin(x - a.x, y - a.y, ex - b.x, ey - b.y, radius)) {
-          hit[w] = true;
-          rank += weights[w] * (h < cf.delay + 1 ? 1.4 : 1.0);
+        if (seg_near_origin(x - a.x, y - a.y, ex - b.x, ey - b.y, hit)) {
+          best[w] = std::max(best[w], early ? 1.55 : (b.st == S_FREE ? 1.0 : 1.25));
+        } else if (best[w] == 0.0 &&
+            seg_near_origin(x - a.x, y - a.y, ex - b.x, ey - b.y, near)) {
+          best[w] = 0.18;
         }
       }
-      if (wall) return rank - 0.12;
+      if (clipped) break;
       x = ex;
       y = ey;
       d.left -= length;
       ++d.age;
     }
-    return rank;
+    double rank = clipped ? -0.12 : 0.0;
+    for (int w = 0; w < W_PROB_N; ++w) rank += weights[w] * best[w];
+    return rank - 0.022 * lane.delay;
   }
 
   static double score_throw_world(const Turn& q, const Path& p, int world) {
-    double score = value(q, p, world);
+    // A modeled fall without a hit cannot buy a real throw.
+    double score = p.events.opp_dead && !p.events.me_dead && !p.hit
+        ? 0.0 : value(q, p, world);
     if (!p.events.me_dead && !p.events.opp_dead) {
-      if (p.events.n_clash > 0) score += 170.0;
+      if (p.events.n_clash > 0) score += p.game.d[q.me].st == D_HAND ? 475.0 : 110.0;
       if (p.game.d[q.me].st == D_GROUND) {
         const Dart& d = p.game.d[q.me];
         const Player& me = p.game.p[q.me], &op = p.game.p[q.opp];
         const i64 delta = ilen(d.x - me.x, d.y - me.y) - ilen(d.x - op.x, d.y - op.y);
-        score -= q.mi.prof.wall_drop_pen_mul * (430.0 + 0.22 * imax(0LL, delta));
+        score -= q.mi.prof.wall_drop_pen_mul * (610.0 + 0.32 * imax(0LL, delta));
       }
+    }
+    if (p.hit && !p.events.me_dead) {
+      if (p.early_hit) score += 3400.0;
+      else if (p.return_hit) score += 950.0;
     }
     return score;
   }
 
-  static bool attack_stop(const BudgetGuard& bg) {
-    return bg.sim_steps >= bg.cap_throw || bg.elapsed_cpu_100ns() >= bg.cpu_soft_100ns ||
-        bg.hard_stop();
+  static Plan throw_plan(const ShotLane& lane, i64 angle) {
+    const Vec2 direction{Game::icos_face(angle), Game::isin_face(angle)};
+    const Action launch = attack(lane.launch, A_THROW, direction);
+    Plan p{lane.delay == 0 ? launch : lane.approach, lane.approach};
+    p.throw_at = lane.delay;
+    p.launch = launch;
+    p.return_side = lane.return_side;
+    return p;
   }
 
-  void search_throw(Turn& q, Action walk, double& best_score, Action& best) {
+  struct ShotScore {
+    double hit = 0.0, early = 0.0, wall = 0.0, loss = 0.0, value = 0.0;
+
+    void add(const Turn& q, const Path& p, int world, double weight) {
+      hit += weight * (p.hit && !p.events.me_dead);
+      early += weight * (p.early_hit && !p.events.me_dead);
+      wall += weight * p.wall_drop;
+      loss += weight * p.events.me_dead;
+      value += weight * score_throw_world(q, p, world);
+    }
+  };
+
+  static void order_worlds(const Turn& q, int* order) {
+    const double* w = q.pred.world_w[q.pred.cur_ctx];
+    for (int i = 0; i < W_PROB_N; ++i) {
+      int j = i;
+      while (j > 0 && w[i] > w[order[j - 1]]) {
+        order[j] = order[j - 1];
+        --j;
+      }
+      order[j] = i;
+    }
+  }
+
+  static double fire_gate(const Turn& q, const Game& root, const ShotScore& shot) {
+    if (shot.wall >= 0.10) return 0.72;
+    const Player& op = root.p[q.opp];
+    const Dart& od = root.d[q.opp];
+    if (op.st == S_RECALL || op.st == S_STUN) return 0.27;
+    if (op.st != S_FREE && !root.dash_moving(op)) return 0.31;
+    if (od.st != D_HAND) return shot.early >= 0.18 ? 0.30 : 0.34;
+    const double prediction = q.pred.predictability;
+    return fclamp(0.455 + 0.20 * (0.50 - prediction) - 0.045 * (shot.early >= 0.24),
+        0.38, 0.58);
+  }
+
+  bool verify_shot(Turn& q, const Plan& plan, const ShotScore& shot, double gate, double& score) {
+    // Test both lateral responses and observed-pace coasting before allowing the shot.
+    const int horizon = plan.throw_at + THROW_H;
+    const Action follow = plan.follow;
+    ShotScore stress{};
+    const Response sides[3] = {Response::Left, Response::Right, Response::Coast};
+    const double mix[3] = {0.39 * q.left_share, 0.39 * (1.0 - q.left_share), 0.61};
+    for (int i = 0; i < 3; ++i) {
+      Path evade = root_path(q, q.main);
+      advance(q, evade, q.main, plan, follow, horizon, true, sides[i]);
+      if (evade.incomplete) return false;
+      stress.add(q, evade, q.main, mix[i]);
+    }
+    const double robust_hit = 0.78 * shot.hit + 0.22 * stress.hit;
+    if (robust_hit < gate || shot.loss > 0.30 || stress.loss > 0.65) return false;
+
+    double counter_loss = 0.0;
+    for (const Response style : {Response::Counter, Response::CounterLate}) {
+      Path counter = root_path(q, W_AGGRO);
+      advance(q, counter, W_AGGRO, plan, follow, horizon, true, style);
+      if (counter.incomplete) return false;
+      if (counter.events.me_dead) {
+        counter_loss += counter.events.opp_dead ? 12500.0 : 47500.0;
+      }
+    }
+    score = 0.78 * shot.value + 0.22 * stress.value -
+        (0.85 + q.pred.w_aggro / 2.0) * counter_loss;
+    if (plan.throw_at > 0 && score > 0.0) score *= 1.0 - 0.07 * plan.throw_at;
+    return true;
+  }
+
+  void search_throw(Turn& q, Action walk, double& best_score, Action& best, int& pull) {
     const Config& cf = q.gi.cfg;
     const Game& root = q.pred.world_now[q.main];
     const Player& me = q.o.me(), &op = root.p[q.opp];
-    const bool locked = op.st != S_FREE && !root.dash_moving(op);
-    const bool unarmed = root.d[q.opp].st != D_HAND;
-    const double gate = locked ? 0.30 :
-        (unarmed ? 0.34 : fclamp(0.46 + 0.16 * (0.50 - q.pred.predictability), 0.38, 0.58));
-    const double* weights = q.pred.world_w[q.pred.cur_ctx];
-    if (me.st != S_FREE || q.o.my_dart().st != D_HAND || cf.throw_pre >= THROW_H ||
-        op.unknown || q.enemy_dist > cf.range + 2 * cf.run_v || attack_stop(q.bg)) return;
+    if (op.unknown || !op.alive || q.o.my_dart().st != D_HAND || cf.throw_pre >= THROW_H ||
+        !TurnClock::can_start(q.bg)) return;
+    const int ready = me.st == S_FREE ? 0 : static_cast<int>(iclamp(me.timer, 1LL, 12LL));
+    if (ready > 6 || (me.st != S_FREE && me.st != S_DASH && me.st != S_SLASHED && me.st != S_STUN) ||
+        q.enemy_dist > cf.range + (ready + 6) * cf.run_v + cf.body_r) return;
 
     const Vec2 toward = norm_move(op.x - me.x, op.y - me.y, UNIT);
-    Action base_walk = move({walk.mx, walk.my});
-    if (q.forced_bridge) base_walk = move(q.guide);
-    const Action variants[3] = {base_walk, move(toward), move({-toward.x, -toward.y})};
-    const int variant_count = q.enemy_dist >= 3000 && q.enemy_dist <= 4800 && !q.forced_bridge ? 3 : 1;
-    Aim list[24]{};
-    int n = 0;
-    auto add = [&](i64 angle, const Action& movement, Vec2 origin) {
-      for (int i = 0; i < n; ++i) {
-        if (list[i].angle == angle && list[i].move.mx == movement.mx && list[i].move.my == movement.my) return;
+    const Vec2 left{-toward.y, toward.x}, right{toward.y, -toward.x};
+    const Action base = q.forced_bridge ? move(q.guide) : move({walk.mx, walk.my});
+    ShotLane lanes[MAX_LANES]{};
+    int n_lanes = 0;
+    auto add_lane = [&](Action approach, Action launch, int delay, int turn) {
+      if (n_lanes >= MAX_LANES || !TurnClock::can_start(q.bg)) return;
+      for (int i = 0; i < n_lanes; ++i) {
+        const ShotLane& lane = lanes[i];
+        if (lane.delay == delay && lane.return_side == turn &&
+            lane.approach.mx == approach.mx && lane.approach.my == approach.my &&
+            lane.launch.mx == launch.mx && lane.launch.my == launch.my) return;
       }
-      if (n == 24 || attack_stop(q.bg)) return;
-      Aim a{angle, movement, 0.0};
-      a.rank = analytical_cover(q, a, origin);
-      list[n++] = a;
+      ShotLane& lane = lanes[n_lanes++];
+      lane = ShotLane{approach, launch, {}, delay, turn};
+      lane.origin = predicted_throw_origin(q, lane);
     };
-    i64 fan[16]{};
-    const Vec2 base = predicted_throw_origin(q, base_walk);
-    const int fan_n = build_aim_fan(q, base, fan);
-    for (int i = 0; i < fan_n; ++i) add(fan[i], base_walk, base);
-    for (int v = 1; v < variant_count; ++v) {
-      const Vec2 origin = predicted_throw_origin(q, variants[v]);
-      i64 variant_fan[16]{};
-      const int dims = build_aim_fan(q, origin, variant_fan);
-      for (int i = 0; i < dims && i < 4; ++i) add(variant_fan[i], variants[v], origin);
+    add_lane(base, base, ready, 0);
+    if (!q.forced_bridge) {
+      const Action step_in = move(toward);
+      const Action step_out = move({-toward.x, -toward.y});
+      const Action strafe_left = move(left), strafe_right = move(right);
+      add_lane(step_in, step_in, ready, 0);
+      add_lane(step_out, step_out, ready, 0);
+      add_lane(strafe_left, strafe_left, ready, 1);
+      add_lane(strafe_right, strafe_right, ready, -1);
+      add_lane(step_in, step_in, imax(2, ready), 1);
+      add_lane(strafe_left, step_in, imax(4, ready), 1);
+      add_lane(strafe_right, step_in, imax(4, ready), -1);
+      add_lane(base, step_in, imax(6, ready), 0);
     }
-    for (int i = 0; i < n && i < 10; ++i) {
-      int jbest = i;
-      for (int j = i + 1; j < n; ++j) if (list[j].rank > list[jbest].rank) jbest = j;
-      std::swap(list[i], list[jbest]);
+
+    Aim list[MAX_SHOTS]{};
+    int n = 0;
+    bool stop_generating = false;
+    i64 angles[MAX_LANES][MAX_FAN]{};
+    int angle_count[MAX_LANES]{};
+    for (int k = 0; k < n_lanes; ++k) {
+      if (!TurnClock::can_start(q.bg)) break;
+      angle_count[k] = build_aim_fan(q, lanes[k], angles[k], k == 0 ? MAX_FAN : 18);
     }
-    for (int i = 0; i < n && i < 10 && !attack_stop(q.bg); ++i) {
-      const Aim& a = list[i];
-      const Vec2 direction{Game::icos_face(a.angle), Game::isin_face(a.angle)};
-      const Plan plan{attack(a.move, A_THROW, direction), a.move, -1};
-      double cover = 0.0, score = 0.0, wall = 0.0;
-      bool complete = true;
-      for (int w = 0; w < W_PROB_N; ++w) {
-        Path path = root_path(q, w);
-        advance(q, path, w, plan, a.move, THROW_H, true);
-        if (path.incomplete) { complete = false; break; }
-        const double block_p = path.p_parry;
-        double hit = path.hit && !path.events.me_dead;
-        double dropped = path.wall_drop;
-        double utility = score_throw_world(q, path, w);
-        if (block_p > 0.0) {
-          Path evade = root_path(q, w);
-          advance(q, evade, w, plan, a.move, THROW_H, true, true);
-          if (evade.incomplete) { complete = false; break; }
-          const double no_block = 1.0 - block_p;
-          hit = block_p * hit + no_block * (evade.hit && !evade.events.me_dead);
-          dropped = block_p * dropped + no_block * evade.wall_drop;
-          utility = block_p * utility + no_block * score_throw_world(q, evade, w);
-        }
-        cover += weights[w] * hit;
-        wall += weights[w] * dropped;
-        score += weights[w] * utility;
+    // Interleave lanes so geometry after stepping in, strafing and delaying is visible
+    // to the ranker even if the clock expires while scoring the widest fan.
+    for (int i = 0; i < MAX_FAN && !stop_generating; ++i) {
+      for (int k = 0; k < n_lanes; ++k) {
+        if (i >= angle_count[k]) continue;
+        if (!TurnClock::can_start(q.bg)) { stop_generating = true; break; }
+        list[n++] = Aim{angles[k][i], k, analytical_cover(q, lanes[k], angles[k][i])};
       }
-      if (!complete) break;
-      if (cover < (wall >= 0.10 ? 0.72 : gate)) continue;
-      Path threat = root_path(q, W_AGGRO);
-      advance(q, threat, W_AGGRO, plan, a.move, THROW_H, true);
-      if (threat.incomplete) break;
-      if (threat.events.me_dead) score += q.pred.w_aggro * value(q, threat, W_AGGRO);
-      if (score > best_score) {
+    }
+    last_throw_dirs = n;
+    bool tried[MAX_SHOTS]{};
+    int by_angle[120]{}, by_lane[MAX_LANES]{};
+    const double* weights = q.pred.world_w[q.pred.cur_ctx];
+    int order[W_PROB_N]{};
+    order_worlds(q, order);
+    for (int i = 0; i < n && TurnClock::can_start(q.bg); ++i) {
+      int next = -1;
+      double highest = -1e18;
+      for (int j = 0; j < n; ++j) {
+        if ((j & 31) == 31 && TurnClock::wall_done(q.bg)) return;
+        if (tried[j]) continue;
+        const Aim& candidate = list[j];
+        const int bin = static_cast<int>(candidate.angle / 300);
+        const double priority = candidate.rank - 0.024 * by_lane[candidate.lane] -
+            0.055 * by_angle[bin] - 0.018 * (by_angle[(bin + 119) % 120] + by_angle[(bin + 1) % 120]);
+        if (priority > highest) {
+          highest = priority;
+          next = j;
+        }
+      }
+      if (next < 0) break;
+      tried[next] = true;
+      const Aim& a = list[next];
+      ++by_angle[a.angle / 300];
+      ++by_lane[a.lane];
+      const ShotLane& lane = lanes[a.lane];
+      const Plan plan = throw_plan(lane, a.angle);
+      const int horizon = lane.delay + THROW_H;
+      double remaining = 1.0;
+      ShotScore estimate{};
+      ++last_throw_trials;
+      bool complete = true;
+      for (int k = 0; k < W_PROB_N; ++k) {
+        const int w = order[k];
+        const double weight = weights[w];
+        Path path = root_path(q, w);
+        advance(q, path, w, plan, lane.approach, horizon, true);
+        if (path.incomplete) { complete = false; break; }
+        const double parry = path.p_parry;
+        estimate.add(q, path, w, weight * (parry > 0.0 ? parry : 1.0));
+        if (parry > 0.0) {
+          const Response preferred = q.left_share >= 0.5 ? Response::Left : Response::Right;
+          Path evade = root_path(q, w);
+          advance(q, evade, w, plan, lane.approach, horizon, true, preferred);
+          if (evade.incomplete) { complete = false; break; }
+          estimate.add(q, evade, w, weight * (1.0 - parry));
+        }
+        remaining -= weight;
+        // Even granting all untested worlds to the shot, including the stress share,
+        // it cannot reach the cheapest admissible gate.
+        if (0.78 * (estimate.hit + std::max(0.0, remaining)) + 0.22 < 0.27 ||
+            estimate.loss > 0.30) { complete = false; break; }
+      }
+      if (!complete) continue;
+      const double gate = fire_gate(q, root, estimate);
+      if (0.78 * estimate.hit + 0.22 < gate || estimate.loss > 0.30) continue;
+      double score = 0.0;
+      if (verify_shot(q, plan, estimate, gate, score) && score > best_score) {
         best_score = score;
         best = plan.start;
+        pull = plan.return_side;
       }
     }
   }
 
-  void search_melee(Turn& q, Action walk, double& best_score, Action& best) {
+  void search_melee(Turn& q, Action walk, double& best_score, Action& best,
+      i64 deadline, int& cursor) {
     const Config& cf = q.gi.cfg;
     const Game& root = q.pred.world_now[q.main];
     const Player& me = q.o.me(), &op = root.p[q.opp];
@@ -4170,66 +4754,86 @@ struct SearchController {
     const i64 reach = slash ? cf.slash_reach : cf.kick_reach;
     const i64 pre = slash ? cf.slash_pre : cf.kick_pre;
     const bool in_dash = cf.dash_slash && root.dash_moving(me);
-    const bool dash_start = dash_allowed(q, me, q.root_cell) && cf.dash_slash &&
+    const bool dash_start = dash_allowed(q, me, q.root_cell) && cf.dash_slash && cf.dash_t > 1 &&
         !q.forced_bridge && q.enemy_dist > reach + cf.run_v;
-    if ((!in_dash && me.st != S_FREE) || op.unknown ||
+    if ((!in_dash && me.st != S_FREE) || op.unknown || !op.alive ||
         q.enemy_dist > reach + (dash_start ? cf.dash_t * cf.dash_v : 3 * cf.run_v) ||
-        pre >= H || attack_stop(q.bg)) return;
+        pre >= H || !within_phase(q, deadline)) return;
 
     const OppFuturePoint& first = q.pred.future_traj[q.main][pre];
+    const OppFuturePoint& second = q.pred.future_traj[q.second][pre];
     const Vec2 direct{op.x - me.x, op.y - me.y};
-    const Vec2 intercept = first.valid ? Vec2{first.x - me.x, first.y - me.y} : direct;
+    const Vec2 intercept = first.valid && first.alive ? Vec2{first.x - me.x, first.y - me.y} : direct;
+    const Vec2 alternate = second.valid && second.alive ? Vec2{second.x - me.x, second.y - me.y} : direct;
     const i64 angle = iatan2(intercept.y, intercept.x);
-    const Vec2 aim[4] = {direct, intercept,
-        {Game::icos_face(angle + 2600), Game::isin_face(angle + 2600)},
-        {Game::icos_face(angle - 2600), Game::isin_face(angle - 2600)}};
+    const Vec2 aims[] = {direct, intercept, alternate,
+        {Game::icos_face(angle + 1450), Game::isin_face(angle + 1450)},
+        {Game::icos_face(angle - 1450), Game::isin_face(angle - 1450)},
+        {Game::icos_face(angle + 3000), Game::isin_face(angle + 3000)},
+        {Game::icos_face(angle - 3000), Game::isin_face(angle - 3000)}};
     const double* w = q.pred.world_w[q.pred.cur_ctx];
-    const Dart& md = q.o.my_dart();
     const bool real_dart = dart_flying(root.d[q.opp].st);
     const Action walking = move({walk.mx, walk.my});
     const int dash_windup = static_cast<int>(cf.dash_pre);
-    for (int k = 0; k < 4 && !attack_stop(q.bg); ++k) {
-      const Vec2 dir = norm_move(aim[k].x, aim[k].y, UNIT);
-      const bool dash = dash_start && k >= 2;
-      Plan plan{attack(walking, A_MELEE, dir), walking, -1};
+    const int dash_ticks = static_cast<int>(iclamp(cf.dash_t - 1, 1LL, H - 1LL));
+    const int count = dash_start ? static_cast<int>(std::size(aims)) + 5 * (dash_ticks + 1) :
+        static_cast<int>(std::size(aims));
+    for (; cursor < count && within_phase(q, deadline); ++cursor) {
+      const int direct_count = static_cast<int>(std::size(aims));
+      const bool dash = cursor >= direct_count;
+      const int i = dash ? (cursor - direct_count) % 5 : cursor;
+      const Vec2 dir = norm_move(aims[i].x, aims[i].y, UNIT);
+      if (!dash && q.enemy_dist > reach + 3 * cf.run_v) continue;
+      if (i > 0 && i <= 2) {
+        const Vec2 old = norm_move(aims[0].x, aims[0].y, UNIT);
+        if (dir.x == old.x && dir.y == old.y) continue;
+      }
+      Plan plan{attack(walking, A_MELEE, dir), walking};
       if (dash) {
-        plan.start = attack(move(dir), A_DASH, dir);
-        if (!can_land_dash(q, plan.start)) continue;
+        const int offset = (cursor - direct_count) / 5;
         const i64 gap = imax(0LL, q.enemy_dist - reach + cf.run_v / 2);
-        const int travel = static_cast<int>(iclamp((gap + cf.dash_v - 1) / cf.dash_v, 1LL,
-            imax(1LL, cf.dash_t - 1)));
+        const int preferred = static_cast<int>(iclamp((gap + cf.dash_v - 1) / cf.dash_v, 0LL, dash_ticks));
+        const int travel = (preferred + offset) % (dash_ticks + 1);
+        plan.start = attack(move(dir), A_DASH, dir);
         plan.timed_melee = dash_windup + travel;
         plan.dash_cancel = true;
-        if (plan.timed_melee >= H || travel >= cf.dash_t) continue;
+        if (plan.timed_melee >= DEEP_H || travel >= cf.dash_t || plan.timed_melee == 0) continue;
       }
-      const int settle = static_cast<int>(imin(32LL, (dash ? plan.timed_melee : 0) +
-          pre + (slash ? cf.slash_post : cf.kick_post)));
-      const int horizon = imax(H, settle);
+
+      const int strike = dash ? plan.timed_melee : 0;
+      const i64 recovery = imin(slash ? cf.slash_post : cf.kick_post, 48LL);
+      const int horizon = static_cast<int>(imax(H, strike + pre + recovery));
       double kill = 0.0, pit = 0.0, combo = 0.0, interrupt = 0.0, score = 0.0;
       bool unsafe = false, complete = true;
       for (int model = 0; model < W_PROB_N; ++model) {
         Path p = root_path(q, model);
-        advance(q, p, model, plan, walking, horizon, true, false, !slash);
+        advance(q, p, model, plan, walking, horizon, true, Response::Model, !slash);
         if (p.incomplete) { complete = false; break; }
         unsafe = unsafe || p.events.me_dead;
+        const Player& enemy = p.game.p[q.opp];
         const bool won = p.events.opp_dead && !p.events.me_dead;
-        if (won) kill += w[model];
-        if (won && p.kick_started && p.game.p[q.opp].cause == K_FALL &&
-            p.game.p[q.opp].killer == q.me) pit += w[model];
-        if (won && p.kick_started && p.hit && (md.st == D_BACK || md.st == D_CALL)) combo += w[model];
+        const bool cut = won && enemy.cause == K_SLASH && enemy.killer == q.me;
+        if (cut) kill += w[model];
+        if (won && p.kick_started && enemy.cause == K_FALL && enemy.killer == q.me) pit += w[model];
+        if (won && p.kick_started && p.return_hit) combo += w[model];
         if (p.kick_interrupt && !p.events.me_dead) interrupt += w[model];
-        score += w[model] * value(q, p, model);
+        if (!won || cut || (p.kick_started && (enemy.killer == q.me || p.return_hit))) {
+          score += w[model] * value(q, p, model);
+        }
       }
       if (!complete) break;
-      const bool legal = slash ? (kill >= (dash || in_dash ? 0.58 : 0.48)) :
-          (pit >= 0.32 || combo >= 0.32 || (!real_dart && interrupt >= 0.48));
-      if (!legal || ((dash || in_dash) && unsafe)) continue;
+      const bool burst = dash || in_dash;
+      const double slash_min = burst ? 0.54 : (op.st == S_FREE ? 0.47 : 0.40);
+      const bool legal = slash ? kill >= slash_min :
+          (pit >= 0.28 || combo >= 0.30 || (!real_dart && interrupt >= 0.46));
+      if (!legal || (burst && unsafe)) continue;
+
       Path threat = root_path(q, W_AGGRO);
-      advance(q, threat, W_AGGRO, plan, walking, horizon, true, false, !slash);
+      advance(q, threat, W_AGGRO, plan, walking, horizon, true, Response::Counter, !slash);
       if (threat.incomplete) break;
-      if (threat.events.me_dead && (dash || in_dash)) continue;
-      score += q.pred.w_aggro * (threat.events.me_dead ? value(q, threat, W_AGGRO) : 0.0);
-      score += pit * 650.0 * q.mi.prof.kick_pit_bonus_mul + 180.0 * interrupt;
+      if (threat.events.me_dead && burst) continue;
+      if (threat.events.me_dead) score += q.pred.w_aggro * value(q, threat, W_AGGRO);
+      score += pit * 2700.0 * q.mi.prof.kick_pit_bonus_mul + 1600.0 * combo + 950.0 * interrupt;
       if (score > best_score) {
         best_score = score;
         best = plan.start;
@@ -4240,51 +4844,92 @@ struct SearchController {
   Action search(const GameInfo& gi, const MapIntel& mi, const DirTables& dirs,
       const SelfHistory& hist, const SideChannel& sc, const OppPredictor& pred,
       const Obs& o, BudgetGuard& bg) {
-    return run_search(gi, mi, dirs, o, pred, sc, hist.last_my_throw_issue_t, bg);
+    return run_search(gi, mi, dirs, o, pred, sc, &hist, hist.last_my_throw_issue_t, bg);
   }
 
   Action search_best_action(const GameInfo& gi, const MapIntel& mi, const Obs& o,
       const OppPredictor& pred, const SideChannel& sc, BudgetGuard& bg) {
     DirTables dirs;
     dirs.init();
-    return run_search(gi, mi, dirs, o, pred, sc, pred.cached_my_throw_issue_t, bg);
+    return run_search(gi, mi, dirs, o, pred, sc, nullptr, pred.cached_my_throw_issue_t, bg);
   }
 
   Action run_search(const GameInfo& gi, const MapIntel& mi, const DirTables& dirs,
-      const Obs& o, const OppPredictor& pred, const SideChannel& sc, i64 throw_issue, BudgetGuard& bg) {
+      const Obs& o, const OppPredictor& pred, const SideChannel& sc, const SelfHistory* hist,
+      i64 throw_issue, BudgetGuard& bg) {
     const int opp = 1 - gi.seat;
-    Turn q{gi, mi, dirs, pred, o, bg, gi.seat, opp, mi.fallen_waves_at(gi.cfg, o.t),
+    Turn q{gi, mi, dirs, pred, o, hist, bg, gi.seat, opp, mi.fallen_waves_at(gi.cfg, o.t),
         pred.top_w1, pred.top_w2, throw_issue, mi.perm_cx, mi.perm_cy,
         RolloutEvaluator::cell_id(mi, o.me().x, o.me().y),
         distance(o.me(), pred.world_now[pred.top_w1].p[opp])};
     if (o.t == 0) {
       strafe_dir_x = strafe_dir_y = strafe_hold_left = 0;
       recall_active = false;
-      recall_start_t = -1;
+      recall_start_t = tracked_obs_t = last_evasion_throw = committed_throw = -1;
+      committed_pull = 0;
+      evasion_left = evasion_right = 1.5;
+      disarm_wave = -1;
     }
-    last_a1_sim = last_a2_sim = last_melee_sim = last_throw_sim = 0;
+    last_a1_sim = last_a2_sim = last_deep_sim = last_melee_sim = last_throw_sim = last_recall_sim = 0;
+    last_throw_dirs = last_throw_trials = 0;
+    q.left_share = estimate_evasion(q);
+    if (committed_throw >= 0 && committed_throw == throw_issue) {
+      q.committed_windup = o.me().st == S_THROW;
+      q.windup_move = committed_move;
+      if (dart_flying(o.my_dart().st)) q.pull_side = committed_pull;
+    }
     const Action fallback = navigation(q);
     prepare_phantoms(q);
+
+    MovementBeam beam;
+    screen_movement(q, fallback, beam);
+    const Config& cf = gi.cfg;
+    const bool near = q.enemy_dist <= cf.range + cf.body_r + 5 * cf.run_v;
+    const bool throw_window = near && o.my_dart().st == D_HAND &&
+        (o.me().st == S_FREE || o.me().timer <= 6);
+    const i64 soft = bg.cpu_soft_100ns;
+    // Give the wider fire fan its own window. Movement resumes afterwards if time remains.
+    refine_movement(q, beam, throw_window ? soft * 40 / 100 : soft * 64 / 100);
+    deepen_movement(q, beam, throw_window ? soft * 51 / 100 : soft * 75 / 100);
     double score = -1e18;
-    Action best = movement_search(q, fallback, score);
-    if (recall_policy(q, true) && !sc.pushed && !q.bg.soft_stop()) {
+    Action best{};
+    best_movement(beam, candidates, best, score);
+
+    bool maintain = false;
+    if (recall_policy(q, true) && !sc.pushed && TurnClock::can_start(bg)) {
+      const int start = bg.sim_steps;
       Path held = root_path(q, W_AGGRO);
-      const Plan stationary{};
-      advance(q, held, W_AGGRO, stationary, Action{}, H, true);
-      if (!held.incomplete && !held.events.me_dead && held.game.p[q.me].st != S_STUN &&
-          held.danger < 125.0) {
-        best = Action{};
-        remember(q, best);
-        return best;
-      }
+      advance(q, held, W_AGGRO, Plan{}, Action{}, DEEP_H, true, Response::Counter);
+      last_recall_sim = bg.sim_steps - start;
+      maintain = !held.incomplete && !held.events.me_dead && held.game.p[q.me].st != S_STUN &&
+          held.danger < 150.0;
     }
     const Action walk = best;
-    const int melee_start = bg.sim_steps;
-    search_melee(q, walk, score, best);
-    last_melee_sim = bg.sim_steps - melee_start;
-    const int throw_start = bg.sim_steps;
-    search_throw(q, walk, score, best);
-    last_throw_sim = bg.sim_steps - throw_start;
+    int melee_next = 0;
+    int start = bg.sim_steps;
+    search_melee(q, walk, score, best, throw_window ? soft * 61 / 100 : soft, melee_next);
+    last_melee_sim = bg.sim_steps - start;
+    start = bg.sim_steps;
+    int pull = 0;
+    search_throw(q, walk, score, best, pull);
+    last_throw_sim = bg.sim_steps - start;
+    if (TurnClock::can_start(bg)) {
+      start = bg.sim_steps;
+      search_melee(q, walk, score, best, soft, melee_next);
+      last_melee_sim += bg.sim_steps - start;
+      refine_movement(q, beam, soft * 91 / 100);
+      deepen_movement(q, beam, soft);
+      Action improved{};
+      double mobility = -1e18;
+      best_movement(beam, candidates, improved, mobility);
+      if (mobility > score) best = improved;
+    }
+    if (maintain) best = Action{};
+    if (best.act == A_THROW) {
+      committed_throw = o.t;
+      committed_move = move({best.mx, best.my});
+      committed_pull = pull;
+    }
     remember(q, best);
     return best;
   }
@@ -4384,7 +5029,7 @@ struct BoomerangBot {
     const GameInfo& gi = info();
     const Config& cf = gi.cfg;
     BudgetGuard bg;
-    bg.start(gi.step_ms);
+    TurnClock::start(bg, gi.step_ms);
 
     // Fast-path 1: self eliminated
     if (!o.me().alive) return Action{};
@@ -4395,7 +5040,7 @@ struct BoomerangBot {
 
     // Bridge opponent worlds to current tick t (M4)
     pred.step_update(gi, mi, dirs, hist, sc, o, bg);
-#ifdef STEP6_DIAG
+#if defined(STEP6_DIAG) || defined(STEP7_DIAG)
     const int perception_steps = bg.sim_steps;
 #endif
 
@@ -4414,6 +5059,19 @@ struct BoomerangBot {
     const i64 elapsed = bg.elapsed_cpu_100ns();
     if (elapsed > max_step_100ns) max_step_100ns = elapsed;
     if (bg.sim_steps > max_sim_steps) max_sim_steps = bg.sim_steps;
+#ifdef STEP7_DIAG
+    const bool searched = opp >= 0 && opp < gi.n && o.p[opp].alive;
+    const long long wall_us = (BudgetGuard::steady_ns() - bg.wall_t0_ns) / 1000;
+    char line[192];
+    const int len = std::snprintf(line, sizeof(line),
+        "S7 %lld %d %d %lld %lld %lld %d %d %d %d %d %d %d %d\n",
+        o.t, perception_steps, bg.sim_steps, elapsed / 10, wall_us, chosen.act,
+        searched ? searcher.last_a1_sim : 0, searched ? searcher.last_a2_sim : 0,
+        searched ? searcher.last_deep_sim : 0, searched ? searcher.last_melee_sim : 0,
+        searched ? searcher.last_throw_sim : 0, searched ? searcher.last_recall_sim : 0,
+        searched ? searcher.last_throw_dirs : 0, searched ? searcher.last_throw_trials : 0);
+    if (len > 0 && len < static_cast<int>(sizeof(line))) std::cerr.write(line, len);
+#endif
 #ifdef STEP6_DIAG
     std::cerr << "S6 " << o.t << ' ' << perception_steps << ' ' << bg.sim_steps << ' '
               << elapsed / 10 << ' ' << chosen.act << ' '
