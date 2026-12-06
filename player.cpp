@@ -3267,6 +3267,19 @@ struct SearchController {
         imax(q.mi.t_dep_walk[cell], q.mi.t_dep_dash[cell]);
   }
 
+  static bool is_protected_frame(const GameInfo& gi, const MapIntel& mi, const Obs& o) {
+    const bool open_known = (mi.kind == MAP_TWINLAKES || mi.kind == MAP_YINYANG ||
+        mi.kind == MAP_STONECIRCLE || mi.kind == MAP_SKYBRIDGE);
+    if (!open_known) return true; // protects ruins, icefloes, and MAP_UNKNOWN
+    const int wave = mi.fallen_waves_at(gi.cfg, o.t);
+    const Player& me = o.me();
+    const int root_cell = RolloutEvaluator::cell_id(mi, me.x, me.y);
+    const i64 dep = me.cd > 0 ? mi.t_dep_walk[root_cell]
+        : imax(mi.t_dep_walk[root_cell], mi.t_dep_dash[root_cell]);
+    const bool root_urgent = dep < 0 || dep - o.t < 45;
+    return (wave >= 1) || (o.t >= gi.cfg.col_start - gi.cfg.col_warn) || root_urgent;
+  }
+
   static void configure_open_det_budget(i64 step_ms, BudgetGuard& bg) {
     const i64 eff_ms = step_ms > 0 ? step_ms : 10;
     bg.cap_stage_a2 = DET_CAP_HARD;
@@ -3593,7 +3606,7 @@ struct SearchController {
     while (!p.finished && (p.step < limit || (finish && (g.p[me].st == S_STUN ||
         (g.over && unstable(q, g)) || (extend_kick && p.kick_started && g.p[opp].st == S_STUN))))) {
       if (q.bg.sim_steps >= q.bg.cap_hard || ((p.step & 3) == 0 &&
-          (q.bg.hard_stop() || (q.protected_v06 && q.bg.elapsed_cpu_100ns() >= 58000)))) {
+          (q.bg.hard_stop() || q.bg.elapsed_cpu_100ns() >= 58000))) {
         p.incomplete = true;
         return;
       }
@@ -4259,6 +4272,130 @@ struct SearchController {
     }
   }
 
+  // Open-map deterministic rollout helper isolated from verbatim v0.6 advance() (Sol P1-2).
+  static void advance_open_det(Turn& q, Path& p, int world, const Plan& plan, const Action& follow,
+      int limit, bool finish, bool suppress_parry = false, bool extend_kick = false) {
+    Game& g = p.game;
+    const Config& cf = q.gi.cfg;
+    const Game& root = q.pred.world_now[world];
+    const int me = q.me, opp = q.opp;
+    while (!p.finished && (p.step < limit || (finish && (g.p[me].st == S_STUN ||
+        (g.over && unstable(q, g)) || (extend_kick && p.kick_started && g.p[opp].st == S_STUN))))) {
+      if (q.bg.sim_steps >= q.bg.cap_hard || ((p.step & 3) == 0 && q.bg.hard_stop())) {
+        p.incomplete = true;
+        return;
+      }
+      q.mi.bind_live_map(cf, g);
+      const Player old_me = g.p[me];
+      const Player& op = g.p[opp];
+      const i64 old_kick_hits = old_me.kick_hits;
+      const i64 old_opp_blocks = op.n_block;
+      const i64 old_drop = old_me.n_drop;
+      const i64 old_opp_st = op.st;
+      const i64 old_opp_dead = !op.alive;
+      const i64 hit_count = g.d[me].hits;
+      const i64 old_opp_dart = g.d[opp].st;
+      Action acts[MAXP]{};
+      if (p.step < limit && !(g.over && p.events.opp_dead)) {
+        acts[me] = planned_move(q, p, plan, follow, true);
+      }
+      if (old_me.st == S_FREE && g.d[me].st == D_HAND && acts[me].act == A_THROW) {
+        p.throw_issue = g.t;
+      } else if (old_me.st == S_FREE && g.d[me].st == D_GROUND && acts[me].act == A_RECALL) {
+        p.recall_issue = g.t;
+      }
+      const i64 issue = g.d[me].st == D_CALL && p.recall_issue >= 0 ? p.recall_issue : p.throw_issue;
+      acts[opp] = q.pred.opp_policy(world, g, q.gi, q.mi, issue, true);
+      const Dart& thrown = g.d[me];
+      if (plan.start.act == A_THROW && op.st == S_FREE && cf.block &&
+          g.d[opp].st == D_HAND && dart_flying(thrown.st) && g.t >= p.throw_issue + cf.delay + 1 &&
+          ilen(thrown.x - op.x, thrown.y - op.y) <=
+              cf.slash_reach + imin(cf.slash_pre, 4LL) * imax(cf.dart_v, cf.ret_v)) {
+        const Action defensive = q.pred.opp_policy(W_AGGRO, g, q.gi, q.mi, issue, true);
+        if (defensive.act == A_MELEE) {
+          const Action natural = q.pred.opp_policy(W_AGGRO, g, q.gi, q.mi, issue, false);
+          const bool reactive = natural.act != A_MELEE || natural.ax != defensive.ax ||
+              natural.ay != defensive.ay;
+          if (reactive) {
+            p.p_parry = std::max(p.p_parry, parry_probability(g, me, opp));
+            if (!suppress_parry) acts[opp] = defensive;
+            else if (acts[opp].act == A_MELEE) {
+              acts[opp] = q.pred.opp_policy(W_STRAFE_L, g, q.gi, q.mi, issue, true);
+            }
+          }
+        }
+      }
+      g.over = false;
+      g.step(acts);
+      q.bg.add_steps(1);
+      ++p.step;
+
+      const Player& now = g.p[me];
+      const Player& enemy = g.p[opp];
+      const Dart& od = g.d[opp];
+      p.events.n_block = static_cast<int>(now.n_block - root.p[me].n_block);
+      p.events.n_clash = static_cast<int>(now.n_clash - root.p[me].n_clash);
+      p.events.n_drop = static_cast<int>(now.n_drop - root.p[me].n_drop);
+      if (now.kick_hits > old_kick_hits) {
+        p.kick_started = true;
+        p.kick_interrupt = p.kick_interrupt || old_opp_st == S_RECALL || old_opp_st == S_THROW;
+      }
+      if (!enemy.alive && !old_opp_dead && g.d[me].hits > hit_count) p.hit = true;
+      if (now.n_drop > old_drop && enemy.n_block == old_opp_blocks) p.wall_drop = true;
+      if (!p.events.me_dead && !now.alive) {
+        p.events.me_dead = true;
+        p.events.dead_step = p.step;
+      }
+      if (!p.events.opp_dead && !enemy.alive) {
+        p.events.opp_dead = true;
+        p.events.kill_step = p.step;
+      }
+      if (now.alive && enemy.alive) {
+        p.danger -= RolloutEvaluator::proximity(cf, now, od);
+        const int tick = static_cast<int>(g.t - q.o.t - 1);
+        if (tick >= 0 && tick < RAY_H && !dart_flying(old_opp_dart)) {
+          const ThreatFrame& frame = q.phantom[tick];
+          for (int i = 0; i < frame.count; ++i) {
+            p.danger += RolloutEvaluator::phantom_cost(cf, old_me, now, frame.rays[i]);
+          }
+        }
+      }
+      if (!now.alive || (g.over && !unstable(q, g))) p.finished = true;
+    }
+  }
+
+  // Batch-safe disarm_advantage for open-map search (Sol P1-3):
+  // returns false instead of silently substituting 0.0 (+85) when budget cutoff prevents BFS.
+  bool disarm_advantage_open_det(Turn& q, const Path& path, double& out_adv) {
+    const Game& g = path.game;
+    const Game& root = q.pred.world_now[q.main];
+    const Dart& od = g.d[q.opp];
+    const Dart& incoming = root.d[q.opp];
+    const i64 x = od.st == D_GROUND ? od.x : incoming.x;
+    const i64 y = od.st == D_GROUND ? od.y : incoming.y;
+    const Player& me = g.p[q.me], &op = g.p[q.opp];
+    const int wave = q.mi.fallen_waves_at(q.gi.cfg, g.t);
+    const Map& map = *q.mi.wave_maps[wave];
+    if (!wall_between(map, x, y, me.x, me.y) && !wall_between(map, x, y, op.x, op.y)) {
+      out_adv = static_cast<double>(ilen(x - op.x, y - op.y) - ilen(x - me.x, y - me.y));
+      return true;
+    }
+    if (emergency_stop(q.bg) || q.bg.soft_stop()) return false;
+    int gx = cell_index(x), gy = cell_index(y);
+    if (!q.mi.snap_to_walkable_cell(wave, gx, gy, gx, gy)) {
+      out_adv = 0.0;
+      return true;
+    }
+    int field[MapIntel::MAXC];
+    q.mi.bfs_walk_dist(wave, gx, gy, field);
+    const int my_cost = field[RolloutEvaluator::cell_id(q.mi, me.x, me.y)];
+    const int op_cost = field[RolloutEvaluator::cell_id(q.mi, op.x, op.y)];
+    if (my_cost < 0) out_adv = -2500.0;
+    else if (op_cost < 0) out_adv = 2500.0;
+    else out_adv = static_cast<double>((op_cost - my_cost) * CELL) / 10;
+    return true;
+  }
+
   Action movement_search_open_det(Turn& q, Action fallback, double& best_score) {
     const int a1_start = q.bg.sim_steps;
     const int n = build_movement(q, fallback);
@@ -4273,9 +4410,9 @@ struct SearchController {
       Path finals[2];
       for (int j = 0; j < 2; ++j) {
         c.snap4[j] = root_path(q, worlds[j]);
-        advance(q, c.snap4[j], worlds[j], c.plan, c.plan.follow, L1, false);
+        advance_open_det(q, c.snap4[j], worlds[j], c.plan, c.plan.follow, L1, false);
         finals[j] = c.snap4[j];
-        advance(q, finals[j], worlds[j], c.plan, c.plan.follow, H, true);
+        advance_open_det(q, finals[j], worlds[j], c.plan, c.plan.follow, H, true);
       }
       if (finals[0].incomplete || finals[1].incomplete) { a1_complete = false; break; }
       c.score = combined(q, finals[0], finals[1]) - strafe_penalty(q, c.plan.start);
@@ -4287,7 +4424,8 @@ struct SearchController {
       }
       if (c.plan.start.act == A_MELEE || c.plan.timed_melee >= 0) {
         if (finals[0].events.n_block > 0) {
-          const double adv = disarm_advantage(q, finals[0]);
+          double adv = 0.0;
+          if (!disarm_advantage_open_det(q, finals[0], adv)) { a1_complete = false; break; }
           if (adv >= 1500) c.score += 500.0 * q.mi.prof.parry_disarm_mul;
           else if (adv < -500 && a1_best_score > -10000.0 && !finals[0].events.opp_dead) c.score -= 900.0;
           else c.score += 85.0;
@@ -4336,7 +4474,7 @@ struct SearchController {
       if (emergency_stop(q.bg)) { pref_ok = false; break; }
       const Candidate& c = candidates[top[rank]];
       sec_prefix[rank] = root_path(q, q.second);
-      advance(q, sec_prefix[rank], q.second, c.plan, c.plan.follow, L1, false);
+      advance_open_det(q, sec_prefix[rank], q.second, c.plan, c.plan.follow, L1, false);
       if (sec_prefix[rank].incomplete) { pref_ok = false; break; }
       melee_cancel[rank] = q.gi.cfg.dash_slash && c.snap4[0].game.dash_moving(c.snap4[0].game.p[q.me]);
     }
@@ -4357,9 +4495,9 @@ struct SearchController {
       Path p0 = c.snap4[0], p7 = c.snap4[1], p1 = sec_prefix[rank];
       Plan extension = c.plan;
       if (d >= 0) extension.route_follow = false;
-      advance(q, p0, q.main, extension, follow, H, true);
-      advance(q, p7, W_AGGRO, extension, follow, H, true);
-      advance(q, p1, q.second, extension, follow, H, true);
+      advance_open_det(q, p0, q.main, extension, follow, H, true);
+      advance_open_det(q, p7, W_AGGRO, extension, follow, H, true);
+      advance_open_det(q, p1, q.second, extension, follow, H, true);
       if (p0.incomplete || p7.incomplete || p1.incomplete) { ok = false; return; }
       const double base = value(q, p0, q.main);
       double sc = combined(q, p0, p7) + blend * (value(q, p1, q.second) - base) -
@@ -4371,7 +4509,8 @@ struct SearchController {
       }
       if (c.plan.start.act == A_MELEE || c.plan.timed_melee >= 0) {
         if (p0.events.n_block > 0) {
-          const double adv = disarm_advantage(q, p0);
+          double adv = 0.0;
+          if (!disarm_advantage_open_det(q, p0, adv)) { ok = false; return; }
           sc += adv >= 1500 ? 500.0 * q.mi.prof.parry_disarm_mul : (adv < -500 ? -900.0 : 85.0);
         } else if (!p0.events.opp_dead) sc -= 100.0;
       }
@@ -4492,7 +4631,7 @@ struct SearchController {
       bool unsafe = false, complete = true;
       for (int model = 0; model < W_PROB_N; ++model) {
         Path p = root_path(q, model);
-        advance(q, p, model, plan, walking, horizon, true, false, !slash);
+        advance_open_det(q, p, model, plan, walking, horizon, true, false, !slash);
         if (p.incomplete) { complete = false; break; }
         unsafe = unsafe || p.events.me_dead;
         const bool won = p.events.opp_dead && !p.events.me_dead;
@@ -4508,7 +4647,7 @@ struct SearchController {
           (pit >= 0.32 || combo >= 0.32 || (!real_dart && interrupt >= 0.48));
       if (!legal || ((dash || in_dash) && unsafe)) continue;
       Path threat = root_path(q, W_AGGRO);
-      advance(q, threat, W_AGGRO, plan, walking, horizon, true, false, !slash);
+      advance_open_det(q, threat, W_AGGRO, plan, walking, horizon, true, false, !slash);
       if (threat.incomplete) { batch_ok = false; break; }
       if (threat.events.me_dead && (dash || in_dash)) continue;
       score += q.pred.w_aggro * (threat.events.me_dead ? value(q, threat, W_AGGRO) : 0.0);
@@ -4587,7 +4726,7 @@ struct SearchController {
         bool complete = true;
         for (int w = 0; w < W_PROB_N; ++w) {
           Path path = root_path(q, w);
-          advance(q, path, w, plan, a.move, THROW_H, true);
+          advance_open_det(q, path, w, plan, a.move, THROW_H, true);
           if (path.incomplete) { complete = false; break; }
           const double block_p = path.p_parry;
           double hit = path.hit && !path.events.me_dead;
@@ -4595,7 +4734,7 @@ struct SearchController {
           double utility = score_throw_world(q, path, w);
           if (block_p > 0.0) {
             Path evade = root_path(q, w);
-            advance(q, evade, w, plan, a.move, THROW_H, true, true);
+            advance_open_det(q, evade, w, plan, a.move, THROW_H, true, true);
             if (evade.incomplete) { complete = false; break; }
             const double no_block = 1.0 - block_p;
             hit = block_p * hit + no_block * (evade.hit && !evade.events.me_dead);
@@ -4609,7 +4748,7 @@ struct SearchController {
         if (!complete) { batch_ok = false; break; }
         if (cover < (wall >= 0.10 ? 0.72 : gate)) continue;
         Path threat = root_path(q, W_AGGRO);
-        advance(q, threat, W_AGGRO, plan, a.move, THROW_H, true);
+        advance_open_det(q, threat, W_AGGRO, plan, a.move, THROW_H, true);
         if (threat.incomplete) { batch_ok = false; break; }
         if (threat.events.me_dead) score += q.pred.w_aggro * value(q, threat, W_AGGRO);
         if (score > batch_score) {
@@ -4651,12 +4790,12 @@ struct SearchController {
       recall_start_t = -1;
     }
     last_a1_sim = last_a2_sim = last_melee_sim = last_throw_sim = 0;
-    // Entry-point protection dispatch (Audit Step 2):
-    // ruins & icefloes (whole match) and any map in_endgame execute verbatim v0.6 path.
+    // Entry-point protection dispatch (Audit Step 2 + Sol P1-1/P2-5):
+    // ruins, icefloes, MAP_UNKNOWN (whole match) and any map in_endgame execute verbatim v0.6 path.
     const i64 root_dep = deadline(q, q.root_cell, o.me());
     const bool root_urgent = root_dep < 0 || root_dep - o.t < 45;
     q.in_endgame = (q.wave >= 1) || (o.t >= gi.cfg.col_start - gi.cfg.col_warn) || root_urgent;
-    q.protected_v06 = (mi.kind == MAP_RUINS || mi.kind == MAP_ICEFLOES || q.in_endgame);
+    q.protected_v06 = is_protected_frame(gi, mi, o);
     if (!q.protected_v06) configure_open_det_budget(gi.step_ms, q.bg);
 
     const Action fallback = navigation(q);
@@ -4665,10 +4804,12 @@ struct SearchController {
     Action best = q.protected_v06
         ? movement_search(q, fallback, score)
         : movement_search_open_det(q, fallback, score);
-    if (recall_policy(q, true) && !sc.pushed && !q.bg.soft_stop()) {
+    if (recall_policy(q, true) && !sc.pushed &&
+        (q.protected_v06 ? !q.bg.soft_stop() : !emergency_stop(q.bg))) {
       Path held = root_path(q, W_AGGRO);
       const Plan stationary{};
-      advance(q, held, W_AGGRO, stationary, Action{}, H, true);
+      if (q.protected_v06) advance(q, held, W_AGGRO, stationary, Action{}, H, true);
+      else advance_open_det(q, held, W_AGGRO, stationary, Action{}, H, true);
       if (!held.incomplete && !held.events.me_dead && held.game.p[q.me].st != S_STUN &&
           held.danger < 125.0) {
         best = Action{};
@@ -4788,6 +4929,13 @@ struct BoomerangBot {
 
     // Fast-path 1: self eliminated
     if (!o.me().alive) return Action{};
+
+    // Pre-M4 budget dispatch (Sol P1-1): open-map frames apply deterministic quota & 6.2/6.5 ms
+    // emergency fuse BEFORE M4 bridging/rollout/phantoms so the old 4.5 ms v0.6 soft limit never
+    // truncates open-map perception worlds.
+    if (!TacticalSearch::is_protected_frame(gi, mi, o)) {
+      TacticalSearch::configure_open_det_budget(gi.step_ms, bg);
+    }
 
     // Sync throw onset & extract zero-delay side channels (M3)
     hist.sync_observed_throw_onset(o, cf);

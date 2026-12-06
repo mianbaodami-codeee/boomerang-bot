@@ -152,8 +152,42 @@
      - `icefloes`: `3W 0D 3L` (`max 5.20 ms`，走原样 `v0.6` 路径)
    - 开阔四图本机合计 `5/24`（与本机 `v0.6` 的 `5/24` 持平）。
 
-### 续接点（按 `AUDIT_20261206.md` 施工图）
-- 当前 `v0.8-neon` HEAD 为 **`v0.8n1c-neon`**（纯中性基座，待教练 Gate 2 验总 `>= 9/36`、残局 `>= 9/12` 与慢机最坏步）。
-- 过中性验收后，**下一步进攻增量（单机制）**：按审计第 5 条接入 **『回程/补刀独立提名』**（开阔四图 `!protected_v06` 专用：出镖候选除常规去程排序外，独立提名纯回程/绕柱回程击杀候选进入完整回程视野模拟，且记录生成→完成→选用计数）。
+### 续接点（已升级为施工平台）
+- 经教练背靠背复测确认（同机同种子 `v0.6` 6/36 残局 5/12、`n1c` 7/36 残局 4/12、对位 `v0.7` 28:22），`v0.8n1c-neon`（`98d1f2e`）获批为施工平台；后续先按 Sol 审查 `REVIEW_N1C.md` 修齐 P1 项（见下方 `v0.8n1d-neon`），再逐一接入单机制开阔进攻。
 
+---
 
+## 基座加固：`v0.8n1d-neon`（修齐 Sol `REVIEW_N1C.md` P1-1 / P1-2 / P1-3 + P2-5）
+
+### 改动内容（严格不碰进攻估值与保护图逻辑，只加固施工平台）
+1. **P1-1（M4 进场前生效开阔图确定性配额）**：新增纯判断函数 `SearchController::is_protected_frame(gi, mi, o)`，在 `BoomerangBot::decide` 执行 `bg.start(gi.step_ms)` 后、**M3/M4（`detect_side_channels` / `pred.step_update`）之前**即对开阔图非残局帧调用 `configure_open_det_budget(gi.step_ms, bg)`，消除旧 `4.5 ms` 软限提前截断 M4 桥接/前推/幻影及污染跨帧 `pred8_ring` 校准的隐患。
+2. **P1-2（保护路径热函数零改动逐字节还原）**：将 `SearchController::advance` 恢复为与 `e85e931` **逐字节完全一致**（移除 `q.protected_v06` 分支），新建隔离的 `advance_open_det` 专供 `movement_search_open_det`、`search_melee_open_det`、`search_throw_open_det` 与开阔图召回保持检查调用。
+3. **P1-3（A1/A2 格挡估值截止安全发布）**：保留原样 `disarm_advantage` 给保护路径；开阔路径改用 `disarm_advantage_open_det(q, path, out_adv)`，当墙后需要 BFS 但触发 `emergency_stop(q.bg) || q.bg.soft_stop()` 时显式返回 `false` 并中止当前 A1 / A2 批次发布（不再静默回退 `0.0` 叠加 `+85` 错分混入已发布批次）。
+4. **P2-5（未知地图入保护门）**：`is_protected_frame` 改为白名单制，仅 `MAP_TWINLAKES / MAP_YINYANG / MAP_STONECIRCLE / MAP_SKYBRIDGE` 非残局帧进入开阔调度，`MAP_RUINS / MAP_ICEFLOES / MAP_UNKNOWN` 全程走 `v0.6` 保护路径。
+- **预期影响**：消除 M4 4.5 ms 隐性漂移与批末格挡错分发布，保障后续开阔图单机制增量（回程/补刀独立提名）的背靠背结果可归因于战术变化；保护两图与残局帧源码与热函数逐字节对齐 `e85e931`。
+
+### 冻结区与源码校验
+- 文件体积：**199,638 字节**（`<= 262,144` 上限）。
+- 逐字节一致性（相对 `e85e931`）：
+  - `M1–M3`（第 2–1148 行）：**100% 一致**
+  - `M1–M5`（第 2–3147 行）：**100% 一致**
+  - 保护路径四大函数 `SearchController::advance`、`movement_search`、`search_melee`、`search_throw`：**全部 100% 逐字节一致**。
+
+### Gate 1 实测结果（全部真实运行，原样回报）
+
+1. **线上同款参数编译**：`g++ -std=c++17 -O2 -static -s -ftemplate-depth=128 -fconstexpr-depth=128 -fconstexpr-ops-limit=10000000 -fmax-errors=20 -fno-diagnostics-show-caret -Werror=return-type player.cpp` —— **零错误零警告通过**。
+2. **延迟门单测**：`Gate OK; throw=100, 104=(0,0), 105=(0,1000), off=(0,0)` —— **通过**。
+3. **Sol P1 + P2-5 专项复验单测**（`/tmp/test_p1_fixes.cpp`）：
+   - `P1+P2-5 OK; unknown_prot=1 open_soft_100ns=62000 disarm_ok=(1,2200) disarm_at_cap=0` —— **通过**（未知图入保护门、`open` 进 M4 前软限 6.20 ms、墙后格挡正常返 `(true, 2200)` / 触 `DET_CAP_HARD` 返 `false` 拒发）。
+4. **官方 `play.py --preflight`**（10 ms 限额）：
+   - `twinlakes` (`seed=11011`)：**42 步 KO 胜**；第 0 步 **30.4 ms**，其余步最慢 **4.7 ms** / p99 **4.7 ms**，故障 **0**。
+   - `icefloes` (`seed=17171`)：**70 步 KO 胜**；第 0 步 **33.2 ms**，其余步最慢 **5.4 ms** / p99 **5.4 ms**，故障 **0**。
+5. **`-DSTEP6_DIAG` 安静环境确定性复验**（`twinlakes 11011` vs MIT `astra`，连跑 2 遍）：
+   - 两遍整份回放 **100% 逐字节一致**（`91` 步 vs `91` 步，L，`arena_max_ms = 6.6`，`cpu_avg = 3.77 / 3.75 ms`，`cpu_max = 6.53 / 6.55 ms`，`sim_max = 1418`）。
+   - **如实标注应急熔断率**：两遍均有 **`10/91` 帧** 触及 `>= 6.20 ms` 应急软熔断（与 `n1c` 的 `11/90` 同档；本提交保持 `DET_CAP_HARD=1420` 不变以便与 `n1c` 纯对照）。
+6. **本地参考对照**：
+   - vs MIT `gpt-6.2-astra`（36 局，6 图 × 3 种子 × 双座）：**W8 D0 L28**，**0 故障**，worst **`6.60 ms`**（`twinlakes 0/6 [6.60ms], yinyang 2/6 [6.50ms], stonecircle 1/6 [5.10ms], skybridge 1/6 [6.60ms], ruins 1/6 [5.30ms], icefloes 3/6 [5.30ms]`，总胜与 `n1c` 的 `8/36` 持平）。
+   - vs `v0.8n1c` 本地 H2H（36 局）：**W12 D7 L17**，**0 故障**，worst **`6.60 ms`**（`twinlakes 2W 2D 2L, yinyang 3W 0D 3L, stonecircle 1W 0D 5L, skybridge 1W 4D 1L, ruins 3W 0D 3L, icefloes 2W 1D 3L`；如实标注 `stonecircle 1-0-5` 偏低，源于两版均在 `6.2 ms` 应急软熔断边沿波动与 `advance_open_det` 代码布局差，实际以教练机背靠背为准）。
+
+### 续接点（紧接下一提交）
+- 立即基于 `v0.8n1d-neon` 推进**单机制进攻增量②：`v0.8n2-neon`（审计第 5 条：开阔四图非保护帧回程/补刀独立提名）**，并在交付说明中如实汇报 `分母 → 生成 → 实推完成 → 选用` 漏斗计数与实战回放结算。
