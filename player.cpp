@@ -1,4 +1,4 @@
-// Boomerang 1v1 Bot — v0.6-m5m6
+// Boomerang 1v1 Bot — v0.8n1-neon (Neon Inc 1: Deterministic Step-Budget Baseline & in_endgame Gate)
 // Team: Antigravity (Carbon: Strategy & Search) x Codex (Astra + Sol: Implementation & Perf)
 // Implemented Units:
 //   [COMPLETE / FROZEN] M1: Core Types, Fast Integer Geometry, Action Sanitizer & Dual BudgetGuard
@@ -3157,6 +3157,11 @@ struct SearchController {
 
   static constexpr int H = 14, L1 = 4, THROW_H = 16, MAX_A1 = 36, MAX_BEAM = 6;
   static constexpr int RAY_H = 18;
+  static constexpr int DET_CAP_A1 = 760;
+  static constexpr int DET_CAP_A2_COMBAT = 900;
+  static constexpr int DET_CAP_A2_NAV = 1220;
+  static constexpr int DET_CAP_ATTACK = 1400;
+  static constexpr int DET_CAP_HARD = 1520;
 
   struct Plan {
     Action start{};
@@ -3207,6 +3212,7 @@ struct SearchController {
     int root_cell;
     i64 enemy_dist;
     bool urgent = false;
+    bool in_endgame = false;
     bool forced_bridge = false;
     bool hybrid = false;
     bool pressing = false;
@@ -3258,6 +3264,11 @@ struct SearchController {
   static i64 deadline(const Turn& q, int cell, const Player& p) {
     return p.cd > 0 ? q.mi.t_dep_walk[cell] :
         imax(q.mi.t_dep_walk[cell], q.mi.t_dep_dash[cell]);
+  }
+
+  static bool is_endgame(const Turn& q) {
+    const Config& cf = q.gi.cfg;
+    return q.wave >= 1 || q.o.t >= cf.col_start - cf.col_warn || q.urgent;
   }
 
   static bool bridge_move(const Turn& q, const Player& p, int wave, Vec2& v) {
@@ -3403,6 +3414,7 @@ struct SearchController {
     const Player& op = q.pred.world_now[q.main].p[q.opp];
     const i64 dep = deadline(q, q.root_cell, p);
     q.urgent = dep < 0 || dep - q.o.t < 45;
+    q.in_endgame = is_endgame(q);
     if (!q.urgent && d.st == D_GROUND && standable(q.gi, d.x, d.y, q.o.t)) {
       q.goal_x = d.x;
       q.goal_y = d.y;
@@ -3570,8 +3582,7 @@ struct SearchController {
     const int me = q.me, opp = q.opp;
     while (!p.finished && (p.step < limit || (finish && (g.p[me].st == S_STUN ||
         (g.over && unstable(q, g)) || (extend_kick && p.kick_started && g.p[opp].st == S_STUN))))) {
-      if (q.bg.sim_steps >= q.bg.cap_hard || ((p.step & 3) == 0 &&
-          (q.bg.hard_stop() || q.bg.elapsed_cpu_100ns() >= 58000))) {
+      if (q.bg.sim_steps >= q.bg.cap_hard || ((p.step & 3) == 0 && q.bg.hard_stop())) {
         p.incomplete = true;
         return;
       }
@@ -3830,13 +3841,23 @@ struct SearchController {
     return static_cast<double>((op_cost - my_cost) * CELL) / 10;
   }
 
+  static void configure_budget(i64 step_ms, BudgetGuard& bg) {
+    const i64 eff_ms = step_ms > 0 ? step_ms : 10;
+    bg.cap_stage_a2 = DET_CAP_ATTACK;
+    bg.cap_throw = DET_CAP_ATTACK;
+    bg.cap_hard = DET_CAP_HARD;
+    bg.cpu_soft_100ns = eff_ms * 5800;     // 5.80 ms emergency soft fuse (above normal det peak)
+    bg.cpu_hard_100ns = eff_ms * 6300;     // 6.30 ms emergency hard fuse
+    bg.wall_hard_ns = eff_ms * 80000000LL; // 800 ms wall fuse
+  }
+
   Action movement_search(Turn& q, Action fallback, double& best_score) {
     const int a1_start = q.bg.sim_steps;
     const int n = build_movement(q, fallback);
     const int worlds[2] = {q.main, W_AGGRO};
     int top[MAX_BEAM]{}, count = 0;
     Action best = fallback;
-    for (int i = 0; i < n && !q.bg.soft_stop() && !q.bg.hard_stop(); ++i) {
+    for (int i = 0; i < n && q.bg.sim_steps < DET_CAP_A1 && !q.bg.soft_stop() && !q.bg.hard_stop(); ++i) {
       Candidate& c = candidates[i];
       Path finals[2];
       for (int j = 0; j < 2; ++j) {
@@ -3876,33 +3897,30 @@ struct SearchController {
       }
     }
     last_a1_sim = q.bg.sim_steps - a1_start;
-    if (q.forced_bridge || q.bg.soft_stop()) return best;
+    if (q.forced_bridge || q.bg.soft_stop() || q.bg.hard_stop()) return best;
     const int a2_start = q.bg.sim_steps;
 
-    const i64 t0 = q.bg.elapsed_cpu_100ns();
-    const bool trim = t0 > 35000;
     double best_extension = -1e18;
     Action refined = best;
     const double w1 = q.pred.world_w[q.pred.cur_ctx][q.main];
     const double w2 = q.pred.world_w[q.pred.cur_ctx][q.second];
     const double blend = w2 / std::max(1e-9, w1 + w2);
     const Dart& my_dart = q.o.my_dart();
-    // Let Stage B use the remaining soft budget on frames with a plausible attack.
+    // Deterministic step budget split: reserve Stage B steps on frames with a plausible attack.
     const bool combat = q.enemy_dist <= q.gi.cfg.range + 2 * q.gi.cfg.run_v &&
         (my_dart.st == D_HAND || q.enemy_dist <= q.gi.cfg.kick_reach + 3 * q.gi.cfg.run_v);
-    const i64 a2_cutoff = combat ? 32000 : q.bg.cpu_soft_100ns;
-    for (int rank = 0; rank < count && rank < (trim ? 4 : MAX_BEAM); ++rank) {
-      if (q.bg.soft_stop() || q.bg.elapsed_cpu_100ns() >= a2_cutoff) break;
+    const int a2_step_cap = combat ? DET_CAP_A2_COMBAT : DET_CAP_A2_NAV;
+    for (int rank = 0; rank < count && rank < MAX_BEAM; ++rank) {
+      if (q.bg.sim_steps >= a2_step_cap || q.bg.soft_stop() || q.bg.hard_stop()) break;
       const Candidate& c = candidates[top[rank]];
       Path secondary = root_path(q, q.second);
       advance(q, secondary, q.second, c.plan, c.plan.follow, L1, false);
       const bool melee_cancel = q.gi.cfg.dash_slash && c.snap4[0].game.dash_moving(c.snap4[0].game.p[q.me]);
-      for (int d = -1; d < (trim ? 6 : 8) + static_cast<int>(melee_cancel); ++d) {
-        if (q.bg.soft_stop() || q.bg.elapsed_cpu_100ns() >= a2_cutoff) break;
-        const int ndir = trim ? 6 : 8;
+      for (int d = -1; d < 8 + static_cast<int>(melee_cancel); ++d) {
+        if (q.bg.sim_steps >= a2_step_cap || q.bg.soft_stop() || q.bg.hard_stop()) break;
         Action follow = c.plan.start.act == A_RECALL ? Action{} :
-            (d < 0 ? c.plan.follow : move(trim && d < ndir ? q.dirs.d12[2 * d] : q.dirs.d8[d % 8]));
-        if (d == ndir && melee_cancel) {
+            (d < 0 ? c.plan.follow : move(q.dirs.d8[d % 8]));
+        if (d == 8 && melee_cancel) {
           const Game& g = c.snap4[0].game;
           follow = attack(c.plan.follow, A_MELEE,
               {g.p[q.opp].x - g.p[q.me].x, g.p[q.opp].y - g.p[q.me].y});
@@ -4075,8 +4093,7 @@ struct SearchController {
   }
 
   static bool attack_stop(const BudgetGuard& bg) {
-    return bg.sim_steps >= bg.cap_throw || bg.elapsed_cpu_100ns() >= bg.cpu_soft_100ns ||
-        bg.hard_stop();
+    return bg.sim_steps >= bg.cap_throw || bg.soft_stop() || bg.hard_stop();
   }
 
   void search_throw(Turn& q, Action walk, double& best_score, Action& best) {
@@ -4245,6 +4262,7 @@ struct SearchController {
 
   Action search_best_action(const GameInfo& gi, const MapIntel& mi, const Obs& o,
       const OppPredictor& pred, const SideChannel& sc, BudgetGuard& bg) {
+    if (bg.cap_hard > DET_CAP_HARD) configure_budget(gi.step_ms, bg);
     DirTables dirs;
     dirs.init();
     return run_search(gi, mi, dirs, o, pred, sc, pred.cached_my_throw_issue_t, bg);
@@ -4385,6 +4403,7 @@ struct BoomerangBot {
     const Config& cf = gi.cfg;
     BudgetGuard bg;
     bg.start(gi.step_ms);
+    SearchController::configure_budget(gi.step_ms, bg);
 
     // Fast-path 1: self eliminated
     if (!o.me().alive) return Action{};
