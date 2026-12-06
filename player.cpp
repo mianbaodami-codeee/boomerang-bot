@@ -1,4 +1,4 @@
-// Boomerang 1v1 Bot — v0.8-step8
+// Boomerang 1v1 Bot — v0.6-m5m6
 // Team: Antigravity (Carbon: Strategy & Search) x Codex (Astra + Sol: Implementation & Perf)
 // Implemented Units:
 //   [COMPLETE / FROZEN] M1: Core Types, Fast Integer Geometry, Action Sanitizer & Dual BudgetGuard
@@ -3157,8 +3157,6 @@ struct SearchController {
 
   static constexpr int H = 14, L1 = 4, THROW_H = 16, MAX_A1 = 36, MAX_BEAM = 6;
   static constexpr int RAY_H = 18;
-  static constexpr int RETURN_H = 48;
-  static constexpr int RETURN_TRIALS = 3;
 
   struct Plan {
     Action start{};
@@ -3564,7 +3562,6 @@ struct SearchController {
     return ilen(p.vx, p.vy) <= g.cf.run_v / 3 && alignment >= 850LL * UNIT ? 0.90 : 0.75;
   }
 
-  template<bool SettleDart = false>
   static void advance(Turn& q, Path& p, int world, const Plan& plan, const Action& follow,
       int limit, bool finish, bool suppress_parry = false, bool extend_kick = false) {
     Game& g = p.game;
@@ -3573,8 +3570,7 @@ struct SearchController {
     const int me = q.me, opp = q.opp;
     while (!p.finished && (p.step < limit || (finish && (g.p[me].st == S_STUN ||
         (g.over && unstable(q, g)) || (extend_kick && p.kick_started && g.p[opp].st == S_STUN))))) {
-      const int step_cap = SettleDart ? q.bg.cap_throw : q.bg.cap_hard;
-      if (q.bg.sim_steps >= step_cap || ((p.step & 3) == 0 &&
+      if (q.bg.sim_steps >= q.bg.cap_hard || ((p.step & 3) == 0 &&
           (q.bg.hard_stop() || q.bg.elapsed_cpu_100ns() >= 58000))) {
         p.incomplete = true;
         return;
@@ -3655,11 +3651,6 @@ struct SearchController {
         }
       }
       if (!now.alive || (g.over && !unstable(q, g))) p.finished = true;
-      if constexpr (SettleDart) {
-        if (!dart_flying(g.d[me].st) && now.st != S_THROW && !unstable(q, g)) {
-          p.finished = true;
-        }
-      }
     }
   }
 
@@ -4096,6 +4087,7 @@ struct SearchController {
     const bool unarmed = root.d[q.opp].st != D_HAND;
     const double gate = locked ? 0.30 :
         (unarmed ? 0.34 : fclamp(0.46 + 0.16 * (0.50 - q.pred.predictability), 0.38, 0.58));
+    const double* weights = q.pred.world_w[q.pred.cur_ctx];
     if (me.st != S_FREE || q.o.my_dart().st != D_HAND || cf.throw_pre >= THROW_H ||
         op.unknown || q.enemy_dist > cf.range + 2 * cf.run_v || attack_stop(q.bg)) return;
 
@@ -4134,110 +4126,38 @@ struct SearchController {
       const Aim& a = list[i];
       const Vec2 direction{Game::icos_face(a.angle), Game::isin_face(a.angle)};
       const Plan plan{attack(a.move, A_THROW, direction), a.move, -1};
-      if (!assess_throw(q, plan, gate, best_score, best)) return;
-    }
-    if (!return_window(q)) return;
-    for (int i = 0; i < n && i < RETURN_TRIALS && !attack_stop(q.bg); ++i) {
-      const Aim& a = list[i];
-      if (a.rank <= 0.0) break;
-      const Vec2 direction{Game::icos_face(a.angle), Game::isin_face(a.angle)};
-      const Plan plan{attack(a.move, A_THROW, direction), a.move, -1};
-      if (!assess_throw<true>(q, plan, gate, best_score, best)) return;
-    }
-  }
-
-  static bool return_window(const Turn& q) {
-    const bool in_endgame = q.urgent || q.o.t + RETURN_H >= q.gi.cfg.cstart() - q.gi.cfg.col_warn;
-    if (in_endgame) return false;
-    return q.mi.kind == MAP_TWINLAKES || q.mi.kind == MAP_YINYANG ||
-        q.mi.kind == MAP_STONECIRCLE || q.mi.kind == MAP_SKYBRIDGE;
-  }
-
-  template<bool SettleDart = false>
-  static bool assess_throw(Turn& q, const Plan& plan, double gate,
-      double& best_score, Action& best) {
-    const auto* weights = q.pred.world_w[q.pred.cur_ctx];
-    const int horizon = SettleDart ? RETURN_H : THROW_H;
-    double cover = 0.0, score = 0.0, wall = 0.0, returns = 0.0;
-    for (int w = 0; w < W_PROB_N; ++w) {
-      Path path = root_path(q, w);
-      advance<SettleDart>(q, path, w, plan, plan.follow, horizon, true);
-      if (path.incomplete) return false;
-      if (SettleDart && !path.finished) return true;
-      const double block_p = path.p_parry;
-      double hit = path.hit && !path.events.me_dead;
-      double return_hit = SettleDart && survived_return_kill(q, path, w);
-      double dropped = path.wall_drop;
-      double utility = score_throw_world(q, path, w);
-      if (block_p > 0.0) {
-        Path evade = root_path(q, w);
-        advance<SettleDart>(q, evade, w, plan, plan.follow, horizon, true, true);
-        if (evade.incomplete) return false;
-        if (SettleDart && !evade.finished) return true;
-        const double no_block = 1.0 - block_p;
-        hit = block_p * hit + no_block * (evade.hit && !evade.events.me_dead);
-        if constexpr (SettleDart) {
-          return_hit = block_p * return_hit + no_block * survived_return_kill(q, evade, w);
-        }
-        dropped = block_p * dropped + no_block * evade.wall_drop;
-        utility = block_p * utility + no_block * score_throw_world(q, evade, w);
-      }
-      cover += weights[w] * hit;
-      returns += weights[w] * return_hit;
-      wall += weights[w] * dropped;
-      score += weights[w] * utility;
-    }
-    if (SettleDart && returns <= 0.0) return true;
-    if (cover < (wall >= 0.10 ? 0.72 : gate)) return true;
-    Path threat = root_path(q, W_AGGRO);
-    advance<SettleDart>(q, threat, W_AGGRO, plan, plan.follow, horizon, true);
-    if (threat.incomplete) return false;
-    if (SettleDart && (threat.events.me_dead || !threat.finished)) return true;
-    if (threat.events.me_dead) score += q.pred.w_aggro * value(q, threat, W_AGGRO);
-    if (score > best_score) {
-      best_score = score;
-      best = plan.start;
-    }
-    return true;
-  }
-
-  static bool survived_return_kill(const Turn& q, const Path& path, int world) {
-    return !path.events.me_dead &&
-        path.game.p[q.me].ret_kills > q.pred.world_now[world].p[q.me].ret_kills;
-  }
-
-  void search_return(Turn& q, double best_score, Action& best) {
-    const Dart& dart = q.o.my_dart();
-    const Player& me = q.o.me();
-    const Player& op = q.pred.world_now[q.main].p[q.opp];
-    const Config& cf = q.gi.cfg;
-    if (dart.st != D_BACK || me.st != S_FREE || op.unknown || !op.alive ||
-        !return_window(q) || q.forced_bridge || best.act != A_NONE ||
-        ilen(dart.x - op.x, dart.y - op.y) > cf.range || attack_stop(q.bg)) return;
-    const Vec2 axis = norm_move(dart.x - me.x, dart.y - me.y, UNIT);
-    const Action options[] = {best, move({-axis.y, axis.x}), move({axis.y, -axis.x})};
-    const auto* weights = q.pred.world_w[q.pred.cur_ctx];
-    // Compare identical horizons, including a rollout of Stage A's first action.
-    double reference = best_score;
-    for (int i = 0; i < 3 && !attack_stop(q.bg); ++i) {
-      const Plan plan{options[i], options[i]};
-      double utility = 0.0, hits = 0.0;
+      double cover = 0.0, score = 0.0, wall = 0.0;
+      bool complete = true;
       for (int w = 0; w < W_PROB_N; ++w) {
         Path path = root_path(q, w);
-        advance<true>(q, path, w, plan, options[i], RETURN_H, true);
-        if (path.incomplete || !path.finished) return;
-        utility += weights[w] * value(q, path, w);
-        if (survived_return_kill(q, path, w)) hits += weights[w];
+        advance(q, path, w, plan, a.move, THROW_H, true);
+        if (path.incomplete) { complete = false; break; }
+        const double block_p = path.p_parry;
+        double hit = path.hit && !path.events.me_dead;
+        double dropped = path.wall_drop;
+        double utility = score_throw_world(q, path, w);
+        if (block_p > 0.0) {
+          Path evade = root_path(q, w);
+          advance(q, evade, w, plan, a.move, THROW_H, true, true);
+          if (evade.incomplete) { complete = false; break; }
+          const double no_block = 1.0 - block_p;
+          hit = block_p * hit + no_block * (evade.hit && !evade.events.me_dead);
+          dropped = block_p * dropped + no_block * evade.wall_drop;
+          utility = block_p * utility + no_block * score_throw_world(q, evade, w);
+        }
+        cover += weights[w] * hit;
+        wall += weights[w] * dropped;
+        score += weights[w] * utility;
       }
+      if (!complete) break;
+      if (cover < (wall >= 0.10 ? 0.72 : gate)) continue;
       Path threat = root_path(q, W_AGGRO);
-      advance<true>(q, threat, W_AGGRO, plan, options[i], RETURN_H, true);
-      if (threat.incomplete || !threat.finished) return;
-      utility += q.pred.w_aggro * value(q, threat, W_AGGRO);
-      if (i == 0) {
-        reference = std::max(reference, utility);
-      } else if (hits >= 0.34 && !threat.events.me_dead && utility > reference) {
-        reference = utility;
-        best = options[i];
+      advance(q, threat, W_AGGRO, plan, a.move, THROW_H, true);
+      if (threat.incomplete) break;
+      if (threat.events.me_dead) score += q.pred.w_aggro * value(q, threat, W_AGGRO);
+      if (score > best_score) {
+        best_score = score;
+        best = plan.start;
       }
     }
   }
@@ -4364,7 +4284,6 @@ struct SearchController {
     last_melee_sim = bg.sim_steps - melee_start;
     const int throw_start = bg.sim_steps;
     search_throw(q, walk, score, best);
-    if (o.my_dart().st == D_BACK) search_return(q, score, best);
     last_throw_sim = bg.sim_steps - throw_start;
     remember(q, best);
     return best;
