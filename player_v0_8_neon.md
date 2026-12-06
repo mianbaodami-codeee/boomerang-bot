@@ -190,4 +190,64 @@
    - vs `v0.8n1c` 本地 H2H（36 局）：**W12 D7 L17**，**0 故障**，worst **`6.60 ms`**（`twinlakes 2W 2D 2L, yinyang 3W 0D 3L, stonecircle 1W 0D 5L, skybridge 1W 4D 1L, ruins 3W 0D 3L, icefloes 2W 1D 3L`；如实标注 `stonecircle 1-0-5` 偏低，源于两版均在 `6.2 ms` 应急软熔断边沿波动与 `advance_open_det` 代码布局差，实际以教练机背靠背为准）。
 
 ### 续接点（紧接下一提交）
-- 立即基于 `v0.8n1d-neon` 推进**单机制进攻增量②：`v0.8n2-neon`（审计第 5 条：开阔四图非保护帧回程/补刀独立提名）**，并在交付说明中如实汇报 `分母 → 生成 → 实推完成 → 选用` 漏斗计数与实战回放结算。
+- 已按序基于 `b073471`（`v0.8n1d-neon`）落盘下方的单机制增量 **`v0.8n2-neon`（审计第 5 条：回程/补刀独立提名）**。
+
+---
+
+## 增量②：`v0.8n2-neon`（审计第 5 条：开阔四图非保护帧回程/补刀独立提名 + `stonecircle` 指纹 M6 兜底）
+
+### 改动内容（严格单机制，仅改 M6 开阔路径，保护路径与 M1–M5 一行不动）
+1. **修复 `v0.8n1d` 在 `stonecircle` 上因冻结区 M2 指纹笔误触发的误保护（不碰冻结区 M1–M3）**：
+   - **实测发现**：冻结区 M2 `select_map_profile` 第 215 行写为 `0x3c60498a99fba870ULL`（多了一个尾零），而官方套件 `/tmp/kit/maps/stonecircle.txt` 实算指纹为 **`0x03c60498a99fba87ULL`**（15 位十六进制），导致 `stonecircle` 一直返回 `MAP_UNKNOWN`。`v0.8n1d` 上线 P2-5 未知图保护后把 `stonecircle` 误路由进了 `protected_v06`（实测 `denom = 0`）。
+   - **M6 修复**：在 `SearchController::is_protected_frame` 中显式匹配 `mi.kind == MAP_STONECIRCLE || mi.fingerprint == 0x03c60498a99fba87ULL`，保留 `M1–M3` 100% 逐字节冻结，同时真 `MAP_UNKNOWN` 与 `ruins` / `icefloes` 继续全程受保护。
+2. **独立回程/补刀提名池（仅 `!q.protected_v06` 的 `search_throw_open_det`）**：
+   - 动态按 `cf.*` 计算完整回程步数 `compute_return_horizon(cf)`（上限 `THROW_RET_MAX_H = 30`，零硬编码物理；默认参数下完整去程+停顿+回程约 29 步）。
+   - 预计算 3 条自身走位轨迹（`base_walk` / `perp_l` / `perp_r`）与 7 概率世界对手轨迹（`< 0.08 ms`），采用**反侧弧线配对**（`+off` 逆时针出镖配 `perp_r` 顺时针侧移、`-off` 顺时针出镖配 `perp_l` 逆时针侧移，外加 `base_walk` 7 偏移 `{450, 900, 1500, 2200, 3000, 3900, 4800}`），O(1) 去程撞墙剪枝，同时检测停顿帧（`dspd == 0`）与回程飞行段命中，按回程解析覆盖率排序独立提名 Top `RET_NOM_MAX = 2` 进入真推（不再受去程排序前三截取限制）。
+   - **预算顺序与安全门**：去程无视线（`outbound_blocked`）时优先执行回程提名；有去程视线时保留完整的 Outbound Batch 0（2 目标，不抢占常规直投）并在未锁定高把握去程杀（`best_score <= 50000.0`）后执行回程提名，总模拟步仍严格封顶 `DET_CAP_HARD = 1420`。
+   - **两世界快筛 + 零落镖严格安全门**：先跑 `q.main` + `q.second` 过滤零命中/去回程撞墙落镖（`wd > 0.01`），通过后再补全其余 5 世界 + `W_AGGRO`；严格要求 `wall <= 0.01`、`unsafe_prob < 0.15`、`!threat.events.me_dead`、`cover >= ret_gate`（`locked ? 0.30 : (unarmed ? 0.34 : 0.38)`）。
+   - **漏斗观测**：在 `#ifdef STEP6_DIAG` 的 `S6` 末尾追加 4 列：`diag_open_throw_turns`（分母）/`diag_ret_gen`（生成）/`diag_ret_done`（实推完成）/`diag_ret_picked`（选用）。
+- **预期影响**：主要覆盖 **`stonecircle`、`yinyang`、`twinlakes`** 的绕柱/反侧回程与空手补刀窗口；`ruins`、`icefloes` 及所有残局帧零改动。
+
+### 冻结区与源码校验
+- 文件体积：**211,795 字节**（`<= 262,144` 上限）。
+- 逐字节一致性（相对 `e85e931`）：
+  - `M1–M3`（第 2–1148 行）：**100% 一致**
+  - `M1–M5`（第 2–3147 行）：**100% 一致**
+  - 保护路径四大函数 `SearchController::advance`、`movement_search`、`search_melee`、`search_throw`：**全部 100% 逐字节一致**。
+
+### Gate 1 实测结果（全部真实运行，原样回报）
+
+1. **线上同款参数编译**：`g++ -std=c++17 -O2 -static -s -ftemplate-depth=128 -fconstexpr-depth=128 -fconstexpr-ops-limit=10000000 -fmax-errors=20 -fno-diagnostics-show-caret -Werror=return-type player.cpp` —— **零错误零警告通过**。
+2. **延迟门单测**：`Gate OK; throw=100, 104=(0,0), 105=(0,1000), off=(0,0)` —— **通过**。
+3. **全 6 图 + 未知图 + Sol P1/P2-5 复验单测**（`/tmp/test_p1_fixes.cpp`）：
+   - `ALL6+P1+P2-5 OK; stonecircle_open=1 unknown_prot=1 open_soft_100ns=62000 disarm_ok=(1,2200) disarm_at_cap=0` —— **通过**（确认 6 张官方地图中 `twinlakes/yinyang/stonecircle/skybridge` 进开阔路径，`ruins/icefloes/MAP_UNKNOWN` 进保护路径）。
+4. **官方 `play.py --preflight`**（10 ms 限额）：
+   - `twinlakes` (`seed=11011`)：**42 步 KO 胜**；第 0 步 **30.9 ms**，其余步最慢 **5.2 ms** / p99 **5.2 ms**，故障 **0**。
+   - `icefloes` (`seed=17171`)：**69 步 KO 胜**；第 0 步 **34.1 ms**，其余步最慢 **5.2 ms** / p99 **5.2 ms**，故障 **0**。
+5. **`-DSTEP6_DIAG` 安静环境确定性复验**（`twinlakes 11011` vs MIT `astra`，连跑 2 遍）：
+   - 两遍整份回放 **100% 逐字节一致**（`53` 步 vs `53` 步，L，`arena_max_ms = 6.6`，`cpu_avg = 3.83 / 3.77 ms`，`cpu_max = 6.53 / 6.55 ms`，`sim_max = 1369`，`fuse62 = 7/53`，漏斗 `7 -> 8 -> 0 -> 0`）。
+6. **本地 36 局 MIT `gpt-6.2-astra` 对照与『分母 → 生成 → 完成 → 选用』漏斗（`STEP6_DIAG`）**：
+   - 总计：**W8 D0 L28**，**0 故障**，worst **`6.80 ms`**（开阔四图 `5/24`，保护两图 `3/12`）。
+   - **漏斗总计**：`分母 690 → 生成 385 → 实推完成 182（47.3%）→ 选用 2`：
+
+| 地图 | vs MIT `astra` | 最慢步 | 分母（开阔出镖帧） | 生成 | 实推完成 | 选用 |
+|---|---|---:|---:|---:|---:|---:|
+| `twinlakes` | `1W 0D 5L` | `6.70 ms` | `210` | `123` | `57` | `0` |
+| `yinyang` | `1W 0D 5L` | `6.60 ms` | `138` | `112` | `85` | `2` |
+| `stonecircle` | `2W 0D 4L` | `6.80 ms` | `122` | `146` | `38` | `0` |
+| `skybridge` | `1W 0D 5L` | `6.70 ms` | `220` | `4` | `2` | `0` |
+| `ruins`（保护） | `2W 0D 4L` | `5.50 ms` | `0` | `0` | `0` | `0` |
+| `icefloes`（保护） | `1W 0D 5L` | `5.20 ms` | `0` | `0` | `0` | `0` |
+
+   - **选用帧实战结算（如实回报）**：2 次选用均在 `yinyang`（`11011/0 t=16` 去程/回程双威胁被敌方第 25 步格挡；`33333/0 t=30` 第 32 步拼镖后第 34 步捡回反投；两局最终 82 / 80 步 L）。
+7. **本地 36 局 H2H（`v0.8n2` vs `v0.8n1c`）**：
+   - 总计：**W15 D9 L12**，**0 故障**，worst **`6.60 ms`**（`twinlakes 2W 3D 1L, yinyang 3W 0D 3L, stonecircle 2W 2D 2L, skybridge 1W 4D 1L, ruins 3W 0D 3L, icefloes 4W 0D 2L`）。
+
+### 如实标注的问题与下步靶子
+1. **漏斗转化率偏低（`182 -> 2`，`stonecircle` 选用 0）的结构根因（实测探针证实审计第 5 条）**：
+   - 在实推完成的 182 例中，约 ~80% 未过 `main+second` 命中初筛（敌方 `opp_policy` 在 `t + delay + 1` 看到出镖后利用 15 步去程+停顿窗侧移躲开）；
+   - 约 ~40 例实际在多世界零落镖零自死命中（其中 `stonecircle` 占 22 例），但因敌方持镖时 `parry_probability = 0.75` 将 80% 原始命中率压至 `cover <= 0.25 < ret_gate (0.38)` 被拦截。本提交坚持不放宽落镖与 `0.38` 安全门，避免盲目丢镖反死。
+   - 另外 `stonecircle` 完成率仅 `38/146`（26%），原因是 A2 战斗配额越界（Sol P2-4）叠加 Outbound Batch 0 后逼近 `DET_CAP_HARD = 1420`。
+2. **续接点**：
+   - 等教练对 `v0.8n1d` / `v0.8n2` 背靠背 Gate 2 反馈；下一单机制候选方向：① 修 Sol P2-4（A2 严格不越 `DET_A2_COMBAT_CAP`，释放 `stonecircle` 回程完成率）+ P2-6/P2-7；② 结合自博弈挖矿（`skybridge` 5/6 平、终结最弱；`twinlakes` 4/6 平），按审计第 7 条攻克 **`search_melee_open_det` 冲刺斩直指/拦截瞄准修复** 与 **`skybridge` 桥头制动/过桥候选**。
+
