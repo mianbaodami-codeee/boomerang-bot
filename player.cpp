@@ -4598,18 +4598,45 @@ struct SearchController {
     const i64 pre = slash ? cf.slash_pre : cf.kick_pre;
     const bool in_dash = cf.dash_slash && root.dash_moving(me);
     const bool dash_start = dash_allowed(q, me, q.root_cell) && cf.dash_slash &&
-        !q.forced_bridge && q.enemy_dist > reach + cf.run_v;
+        q.enemy_dist > reach + cf.run_v;
     if ((!in_dash && me.st != S_FREE) || op.unknown ||
         q.enemy_dist > reach + (dash_start ? cf.dash_t * cf.dash_v : 3 * cf.run_v) ||
         pre >= H || q.bg.sim_steps >= DET_CAP_ATTACK || emergency_stop(q.bg)) return;
 
-    const OppFuturePoint& first = q.pred.future_traj[q.main][pre];
     const Vec2 direct{op.x - me.x, op.y - me.y};
-    const Vec2 intercept = first.valid ? Vec2{first.x - me.x, first.y - me.y} : direct;
+    // Dynamic dash-cancel inertia slide distance computed from cf.* (zero hardcoded physics).
+    i64 dash_slide = 0;
+    if (dash_start) {
+      i64 v = cf.dash_v;
+      for (i64 s = 0; s < pre; ++s) {
+        v = imax(0LL, v - cf.acc);
+        dash_slide += v;
+      }
+    }
+    const i64 dash_gap = imax(0LL, q.enemy_dist - reach - dash_slide + cf.run_v / 2);
+    const int dash_travel = static_cast<int>(iclamp(
+        (dash_gap + cf.dash_v - 1) / imax(1LL, cf.dash_v), 1LL, imax(1LL, cf.dash_t - 1)));
+    const int impact_h = dash_start
+        ? static_cast<int>(iclamp(cf.dash_pre + dash_travel + pre, 1LL,
+            static_cast<i64>(OppPredictor::FUTURE_H)))
+        : static_cast<int>(pre);
+    const OppFuturePoint& lead_pt = q.pred.future_traj[q.main][impact_h];
+    const Vec2 intercept = (lead_pt.valid && lead_pt.alive)
+        ? Vec2{lead_pt.x - me.x, lead_pt.y - me.y} : direct;
     const i64 angle = iatan2(intercept.y, intercept.x);
-    const Vec2 aim[4] = {direct, intercept,
-        {Game::icos_face(angle + 2600), Game::isin_face(angle + 2600)},
-        {Game::icos_face(angle - 2600), Game::isin_face(angle - 2600)}};
+    Vec2 aims[4]{};
+    if (dash_start) {
+      aims[0] = intercept;
+      aims[1] = direct;
+      aims[2] = {Game::icos_face(angle + 1400), Game::isin_face(angle + 1400)};
+      aims[3] = {Game::icos_face(angle - 1400), Game::isin_face(angle - 1400)};
+    } else {
+      aims[0] = direct;
+      aims[1] = intercept;
+      aims[2] = {Game::icos_face(angle + 2600), Game::isin_face(angle + 2600)};
+      aims[3] = {Game::icos_face(angle - 2600), Game::isin_face(angle - 2600)};
+    }
+    const int max_k = (dash_start && q.forced_bridge) ? 2 : 4;
     const double* w = q.pred.world_w[q.pred.cur_ctx];
     const Dart& md = q.o.my_dart();
     const bool real_dart = dart_flying(root.d[q.opp].st);
@@ -4618,20 +4645,17 @@ struct SearchController {
     double batch_score = best_score;
     Action batch_best = best;
     bool batch_ok = true;
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < max_k; ++k) {
       if (emergency_stop(q.bg)) { batch_ok = false; break; }
-      const Vec2 dir = norm_move(aim[k].x, aim[k].y, UNIT);
-      const bool dash = dash_start && k >= 2;
+      const Vec2 dir = norm_move(aims[k].x, aims[k].y, UNIT);
+      const bool dash = dash_start;
       Plan plan{attack(walking, A_MELEE, dir), walking, -1};
       if (dash) {
         plan.start = attack(move(dir), A_DASH, dir);
         if (!can_land_dash(q, plan.start)) continue;
-        const i64 gap = imax(0LL, q.enemy_dist - reach + cf.run_v / 2);
-        const int travel = static_cast<int>(iclamp((gap + cf.dash_v - 1) / cf.dash_v, 1LL,
-            imax(1LL, cf.dash_t - 1)));
-        plan.timed_melee = dash_windup + travel;
+        plan.timed_melee = dash_windup + dash_travel;
         plan.dash_cancel = true;
-        if (plan.timed_melee >= H || travel >= cf.dash_t) continue;
+        if (plan.timed_melee >= H || dash_travel >= cf.dash_t) continue;
       }
       const int settle = static_cast<int>(imin(32LL, (dash ? plan.timed_melee : 0) +
           pre + (slash ? cf.slash_post : cf.kick_post)));

@@ -249,5 +249,46 @@
    - 约 ~40 例实际在多世界零落镖零自死命中（其中 `stonecircle` 占 22 例），但因敌方持镖时 `parry_probability = 0.75` 将 80% 原始命中率压至 `cover <= 0.25 < ret_gate (0.38)` 被拦截。本提交坚持不放宽落镖与 `0.38` 安全门，避免盲目丢镖反死。
    - 另外 `stonecircle` 完成率仅 `38/146`（26%），原因是 A2 战斗配额越界（Sol P2-4）叠加 Outbound Batch 0 后逼近 `DET_CAP_HARD = 1420`。
 2. **续接点**：
-   - 等教练对 `v0.8n1d` / `v0.8n2` 背靠背 Gate 2 反馈；下一单机制候选方向：① 修 Sol P2-4（A2 严格不越 `DET_A2_COMBAT_CAP`，释放 `stonecircle` 回程完成率）+ P2-6/P2-7；② 结合自博弈挖矿（`skybridge` 5/6 平、终结最弱；`twinlakes` 4/6 平），按审计第 7 条攻克 **`search_melee_open_det` 冲刺斩直指/拦截瞄准修复** 与 **`skybridge` 桥头制动/过桥候选**。
+   - 已基于 `88048fa` 落盘下方单机制增量 **`v0.8n3-neon`（审计第 7 条：开阔图 `search_melee_open_det` 冲刺斩/冲刺踢直指与拦截瞄准 + 滑行时机 + 桥面直轴冲刺）**。
+
+---
+
+## 增量③：`v0.8n3-neon`（审计第 7 条：开阔图冲刺斩/冲刺踢直指瞄准、滑行时机与桥面直轴终结）
+
+### 改动内容（严格单机制，仅改 M6 开阔路径 `search_melee_open_det`，保护路径与 M1–M5 零改动）
+1. **修复冲刺斩/冲刺踢瞄准空洞（直指/拦截与动态滑行距）**：
+   - 原 `search_melee_open_det` 在 `dash_start == true`（`enemy_dist > reach + run_v`）时仅对 `k = 2, 3`（`±26°` 偏角）启用冲刺，从未评估直指/拦截方向的冲刺斩，且在 `skybridge` 窄桥上 `±26°` 全部掉坑被 `can_land_dash` 淘汰。
+   - 现按 `cf.dash_v / cf.acc / pre`（零硬编码）精确累加冲刺取消进前摇期间的惯性滑行距 `dash_slide`，据此计算最优 `dash_travel` 与落点拦截步 `impact_h = iclamp(cf.dash_pre + dash_travel + pre, 1, FUTURE_H)`。
+   - 当 `dash_start == true` 时所有候选均启用冲刺，瞄准改为 **`intercept(impact_h)`、`direct`、`angle ± 14°`**。
+2. **桥面直轴冲刺终结（针对自博弈靶子 2 `skybridge` 5/6 平局）**：
+   - 允许在 `q.forced_bridge == true` 时仅对前 2 个直轴候选（`k = 0, 1`：`intercept` 与 `direct`）尝试冲刺斩/冲刺踢，仍严格过 `can_land_dash`、7 世界 `!unsafe`、`!threat.events.me_dead` 以及原 `kill >= 0.58` / `pit >= 0.32` 门槛。
+- **预期影响**：主要影响 **`twinlakes`、`skybridge`、`yinyang`** 的中近距冲刺斩/冲刺踢终结；`ruins`、`icefloes` 及所有残局帧零改动。
+
+### 冻结区与源码校验
+- 文件体积：**212,680 字节**（`<= 262,144` 上限）。
+- 逐字节一致性（相对 `e85e931`）：
+  - `M1–M3`（第 2–1148 行）：**100% 一致**
+  - `M1–M5`（第 2–3147 行）：**100% 一致**
+  - 保护路径四大函数 `SearchController::advance`、`movement_search`、`search_melee`、`search_throw`：**全部 100% 逐字节一致**。
+
+### Gate 1 实测结果（全部真实运行，原样回报）
+
+1. **线上同款参数编译**：`g++ -std=c++17 -O2 -static -s -ftemplate-depth=128 -fconstexpr-depth=128 -fconstexpr-ops-limit=10000000 -fmax-errors=20 -fno-diagnostics-show-caret -Werror=return-type player.cpp` —— **零错误零警告通过**。
+2. **延迟门单测**：`Gate OK; throw=100, 104=(0,0), 105=(0,1000), off=(0,0)` —— **通过**。
+3. **全 6 图 + 未知图 + Sol P1/P2-5 复验单测**（`/tmp/test_p1_fixes.cpp`）：
+   - `ALL6+P1+P2-5 OK; stonecircle_open=1 unknown_prot=1 open_soft_100ns=62000 disarm_ok=(1,2200) disarm_at_cap=0` —— **通过**。
+4. **官方 `play.py --preflight`**（10 ms 限额）：
+   - `twinlakes` (`seed=11011`)：**42 步 KO 胜**；第 0 步 **33.3 ms**，其余步最慢 **5.3 ms** / p99 **5.3 ms**，故障 **0**。
+   - `icefloes` (`seed=17171`)：**69 步 KO 胜**；第 0 步 **36.0 ms**，其余步最慢 **5.3 ms** / p99 **5.3 ms**，故障 **0**。
+5. **`-DSTEP6_DIAG` 安静环境确定性复验**（`twinlakes 11011` vs MIT `astra`，连跑 2 遍）：
+   - 两遍整份回放 **100% 逐字节一致**（`53` 步 vs `53` 步，L，`arena_max_ms = 6.6`，`cpu_avg = 3.72 / 3.74 ms`，`cpu_max = 6.53 / 6.53 ms`，`sim_max = 1369`，`fuse62 = 7/53`）。
+6. **本地 3×36 局参考对照（全 108 局 0 故障，最慢步 `6.60 ms`）**：
+   - **vs `v0.8n1c` H2H（36 局）**：**W17 D8 L11（+6 净胜）**，worst **`6.60 ms`**（`twinlakes 3W 2D 1L, yinyang 3W 0D 3L, stonecircle 2W 2D 2L, skybridge 2W 3D 1L, ruins 3W 0D 3L, icefloes 4W 1D 1L`；六图全部持平或占优，开阔四图 `10W 7D 7L`）。
+   - **vs `v0.8n2` H2H（36 局）**：**W13 D10 L13**，worst **`6.60 ms`**（`twinlakes 3W 2D 1L, yinyang 3W 0D 3L, stonecircle 1W 2D 3L, skybridge 0W 6D 0L, ruins 2W 0D 4L, icefloes 4W 0D 2L`；`twinlakes` 对位占优 `+2`）。
+   - **vs MIT `gpt-6.2-astra`（36 局）**：**W7 D0 L29**，worst **`6.60 ms`**（开阔四图 `5/24`：`twinlakes 1/6, yinyang 1/6, stonecircle 2/6, skybridge 1/6`；保护两图 `ruins 0/6, icefloes 2/6` 属本机 `v0.6` 时钟漂移，实际以教练机背靠背为准）。
+
+### 如实标注与续接点
+- **如实备注**：对位 `v0.8n1c` 取得 `17W 8D 11L`（`twinlakes 3-2-1`、`skybridge 2-3-1`），但对位 `v0.8n2` 在 `skybridge` 仍为 `0W 6D 0L`——主因是天桥相持距离多在 4.5–6.5 m（超出冲刺斩射程 4.5 m），且双持镖对峙下 `parry_probability = 0.75` 导致 `search_throw_open_det` 长期哑火。
+- **下一步候选单机制**：① 审计第 6 条（`advance_open_det` 修正“我方先击杀、续推 2 步假落坑被误判平局”，直接解开桥面/湖岸一换零终结）；② Sol `REVIEW_N1C.md` P2-4（A2 严格配额不越界）+ P2-6（短移动向量释放点归一化 194 mm 误差，精准命中 `skybridge` 桥头短向量）+ P2-7（对手捡回镖后格挡奖励误算）。等待教练对 `v0.8n2` / `v0.8n3` 的背靠背 Gate 2 反馈后按优先度推进。
+
 
