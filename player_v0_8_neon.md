@@ -108,7 +108,52 @@
      - `icefloes`: `4W 0D 2L`（`max 6.30 ms`，6 局步数与 `v0.8n1` 完全一致）
    - **如实备注**：① `preflight` 中 `icefloes` 最慢步升至 `6.4 ms`（仍继承自 `n1` 的 `DET_CAP_HARD=1520` / `cpu_hard=6.3ms`），若教练机对 `n1` 反馈慢机超时风险或基座未达 `9/36 & 9/12`，下一提交优先回调基座预算再推增量③；② 本机对照仅作本地参考，以教练机官方 `astra` Gate 2 数据为准。
 
-### 续接点
-- 当前已推分支 `v0.8-neon` 最新提交为 **`v0.8n2-neon`**（增量②）。
-- 下一步：等待教练机 `n1` / `n2` Gate 2 反馈；若基座预算需回调则先校准，达标后推进 **增量③ `v0.8n3-neon`（非残局两段式出镖筛选 + 回程弧视野与全弧定价，打破双方持镖格挡死锁）**。
+---
+
+## 基座回调：`v0.8n1c-neon`（按 `AUDIT_20261206.md` 迁移第 2 步重做中性基座）
+
+### 回调原因（如实记录）
+- 教练机 Gate 2 测 `v0.8n1`（`a99230b`）对官方 `astra` 为 **W8 D0 L28**（残局 `ruins 1/6 + icefloes 4/6 = 5/12`，最坏步 `8.0 ms`，0 故障），未达中性标准（`>= 9/36` 且残局 `>= 9/12`）。
+- 结合 `AUDIT_20261206.md` 与本机 `STEP6_DIAG` 定位两项根因：① `a99230b` 存在假门控（算了 `in_endgame` 但未分派旧路径，且全局 `DET_CAP_A1=760` 截断了 `build_movement` 末尾的 `A_RECALL` 与 `A_MELEE` 格挡候选，导致 `ruins` 从 `5/6` 跌至 `1/6`）；② 此前短回合已推的 `e56e9a4`（`v0.8n2` 冲刺斩改动）叠在了未达标的 `n1` 上。
+- 本提交以正常前向提交把 `player.cpp` 回到**纯中性基座**（暂撤 `e56e9a4` 的 `search_melee` 改动，待本基座过教练中性验收后再按审计路线单机制接入）。
+
+### 改动内容（严格对齐 `AUDIT_20261206.md` 迁移第 2 步）
+1. **入口真门控分派（`protected_v06`）**：在 `run_search` 入口计算 `q.in_endgame = (q.wave >= 1) || (o.t >= cf.col_start - cf.col_warn) || root_urgent` 与 `q.protected_v06 = (mi.kind == MAP_RUINS || mi.kind == MAP_ICEFLOES || q.in_endgame)`：
+   - **`q.protected_v06 == true`**：整局 `ruins` / `icefloes` 及四张开阔图进入 `in_endgame` 后，完全保留 `BudgetGuard::start(gi.step_ms)` 并直调原样未改的 `v0.6` (`e85e931`) 路径（`movement_search`、`search_melee`、`search_throw`、`advance`），从构造上保证保护图与残局等价。
+   - **`q.protected_v06 == false`**（仅开阔四图非残局帧）：调用独立的新调度路径（`movement_search_open_det`、`search_melee_open_det`、`search_throw_open_det`），与旧路径隔离避免代码生成漂移。
+2. **固定候选顺序 + 完整批次原子发布（只发布最近一个完整比较批次）**：
+   - **A1 完整批次**：按 `build_movement` 固定顺序算完所有 `n` 个候选（不截断 `A_RECALL` 与格挡），仅全部完成时原子发布 A1 结果。
+   - **A2 对称完整批次**：按确定性步数动态定束宽 `beam_n`（战斗帧 `<= 3`、非战斗帧 `<= 4`，满足 `sim_steps + beam_n * 154 <= a2_cap`）；Batch 1 在所有 `beam_n` 上对称跑 `{-1, 0, 2, 4, 6}` + 冲刺取消，全部完成才发布；若余量满足 `sim_steps + beam_n * 120 <= a2_cap`，再跑 Batch 2 `{1, 3, 5, 7}` 并仅完整时发布。
+   - **Stage B 完整批次**：`search_melee_open_det`（4 候选整批原子发布）；`search_throw_open_det` 按每批 `DET_THROW_BATCH = 2` 个目标分批原子发布（批前校验确定性余量，每批全完才更新最优动作）。
+   - **确定性配额 + 应急退出**：`DET_A2_COMBAT_CAP=1060`、`DET_A2_NAV_CAP=1360`、`DET_CAP_ATTACK=1280`、`DET_CAP_HARD=1420`；线程 CPU `6.20/6.50 ms` 与墙钟 `800 ms` 仅作应急退出。
+- **预期影响**：`ruins + icefloes` 与所有残局帧等价恢复 `v0.6`（目标复现 `9/12`）；开阔四图切换为完整批次确定性调度且零超时。
+
+### 冻结区与源码校验
+- 文件体积：**192,395 字节**（`<= 262,144` 上限）。
+- 逐字节一致性：`M1–M3`（第 2–1148 行）与 `e85e931` **100% 一致**；`M1–M5`（第 2–3147 行）与 `e85e931` **100% 一致**；原 `v0.6` 的 `movement_search` / `search_melee` / `search_throw` 本体保持未改动。
+
+### Gate 1 实测结果（全部真实运行，原样回报）
+
+1. **线上同款参数编译**：`g++ -std=c++17 -O2 -static -s -ftemplate-depth=128 -fconstexpr-depth=128 -fconstexpr-ops-limit=10000000 -fmax-errors=20 -fno-diagnostics-show-caret -Werror=return-type player.cpp` —— **零错误零警告通过**。
+2. **延迟门单测**：`Gate OK; throw=100, 104=(0,0), 105=(0,1000), off=(0,0)` —— **通过**。
+3. **官方 `play.py --preflight`**（10 ms 限额）：
+   - `twinlakes` (`seed=11011`)：**42 步 KO 胜**；第 0 步 **29.1 ms**，其余步最慢 **5.2 ms** / p99 **5.2 ms**，故障 **0**。
+   - `icefloes` (`seed=17171`)：**69 步 KO 胜**；第 0 步 **35.6 ms**，其余步最慢 **5.2 ms** / p99 **5.2 ms**，故障 **0**。
+4. **`-DSTEP6_DIAG` 安静环境确定性复验**（`twinlakes 11011` vs MIT `astra`，连跑 2 遍）：
+   - 两遍整份回放 **100% 逐字节一致**（`91` 步 vs `91` 步，L，`max_ms = 6.6`）；逐阶段均值/最大：M3+M4 `149.1/168`、A1 `282.2/701`、A2 `423.6/690`、近战 `15.9/352`、出镖 `117.7/434`、总计 `988.4/1418`、线程 CPU `3.83/6.57 ms`。
+   - **如实标注应急熔断率**：该局 90 帧中有 **11/90 帧** 触及 `>= 6.2 ms` 应急软熔断（虽本机连跑两遍摘要一致，但重载帧仍有约 12% 触发应急退出，教练机实测将一并检验实际步时与波动）。
+5. **本地参考对照 vs MIT `gpt-6.2-astra`（36 局，6 图 × 3 种子 11011/22222/33333 × 双座）**：
+   - 实测：**W8 D0 L28**，**0 故障**，worst `6.70 ms`（保护两图 `ruins <= 5.50 ms`、`icefloes <= 5.20 ms`）：
+     - `twinlakes`: `0W 0D 6L` (`max 6.70 ms`)
+     - `yinyang`: `2W 0D 4L` (`max 6.00 ms`)
+     - `stonecircle`: `2W 0D 4L` (`max 6.40 ms`)
+     - `skybridge`: `1W 0D 5L` (`max 6.50 ms`)
+     - `ruins`: `0W 0D 6L` (`max 5.50 ms`，走原样 `v0.6` 路径，`11011/0` 104 步、`11011/1` 138 步、`33333/0` 69 步均与本机 `v0.6` 同步数)
+     - `icefloes`: `3W 0D 3L` (`max 5.20 ms`，走原样 `v0.6` 路径)
+   - 开阔四图本机合计 `5/24`（与本机 `v0.6` 的 `5/24` 持平）。
+
+### 续接点（按 `AUDIT_20261206.md` 施工图）
+- 当前 `v0.8-neon` HEAD 为 **`v0.8n1c-neon`**（纯中性基座，待教练 Gate 2 验总 `>= 9/36`、残局 `>= 9/12` 与慢机最坏步）。
+- 过中性验收后，**下一步进攻增量（单机制）**：按审计第 5 条接入 **『回程/补刀独立提名』**（开阔四图 `!protected_v06` 专用：出镖候选除常规去程排序外，独立提名纯回程/绕柱回程击杀候选进入完整回程视野模拟，且记录生成→完成→选用计数）。
+
 
