@@ -4604,25 +4604,79 @@ struct SearchController {
         pre >= H || q.bg.sim_steps >= DET_CAP_ATTACK || emergency_stop(q.bg)) return;
 
     const Vec2 direct{op.x - me.x, op.y - me.y};
-    // Dynamic dash-cancel inertia slide distance computed from cf.* (zero hardcoded physics).
+    // Dynamic dash-cancel inertia slide & dash_pre windup position from cf.* (zero hardcoded physics).
     i64 dash_slide = 0;
+    i64 pre_x = me.x, pre_y = me.y;
     if (dash_start) {
       i64 v = cf.dash_v;
       for (i64 s = 0; s < pre; ++s) {
         v = imax(0LL, v - cf.acc);
         dash_slide += v;
       }
+      i64 vx = me.vx, vy = me.vy;
+      for (i64 s = 0; s < cf.dash_pre; ++s) {
+        i64 ax = -vx, ay = -vy;
+        cap_len(ax, ay, cf.acc);
+        vx += ax; vy += ay;
+        pre_x += vx; pre_y += vy;
+      }
     }
-    const i64 dash_gap = imax(0LL, q.enemy_dist - reach - dash_slide + cf.run_v / 2);
-    const int dash_travel = static_cast<int>(iclamp(
-        (dash_gap + cf.dash_v - 1) / imax(1LL, cf.dash_v), 1LL, imax(1LL, cf.dash_t - 1)));
-    const int impact_h = dash_start
-        ? static_cast<int>(iclamp(cf.dash_pre + dash_travel + pre, 1LL,
-            static_cast<i64>(OppPredictor::FUTURE_H)))
-        : static_cast<int>(pre);
-    const OppFuturePoint& lead_pt = q.pred.future_traj[q.main][impact_h];
+    const int dash_windup = static_cast<int>(cf.dash_pre);
+    const int max_travel = static_cast<int>(imax(1LL, cf.dash_t - 1));
+    const i64 safe_reach = imax(0LL, reach - cf.run_v);
+
+    // Query active bridge axis & forbid_oblique_dash when forced_bridge is active (Sol REVIEW_N3 P1-2).
+    bool forbid_oblique = false;
+    bool bridge_horiz = false;
+    bool have_bridge_axis = false;
+    if (dash_start && q.forced_bridge) {
+      Vec2 dummy_mv{};
+      q.mi.query_bridge_control(q.wave, me.x, me.y, me.vx, me.vy,
+          q.goal_x, q.goal_y, dummy_mv, forbid_oblique);
+      const i64 margin = CELL + CELL / 3;
+      for (const auto& br : q.mi.bridges) {
+        if (q.wave > br.valid_until_wave) continue;
+        if (br.horizontal) {
+          const bool near_span = (me.x >= br.span_lo - margin && me.x <= br.span_hi + margin &&
+              iabs(me.y - br.mid_coord) <= (2 * CELL - 100));
+          if (!near_span) continue;
+          const bool on_br = (me.x >= br.span_lo && me.x <= br.span_hi);
+          const bool want = on_br || (me.x < br.span_lo && q.goal_x > br.span_lo + CELL) ||
+              (me.x > br.span_hi && q.goal_x < br.span_hi - CELL);
+          if (want) { bridge_horiz = true; have_bridge_axis = true; break; }
+        } else {
+          const bool near_span = (me.y >= br.span_lo - margin && me.y <= br.span_hi + margin &&
+              iabs(me.x - br.mid_coord) <= (2 * CELL - 100));
+          if (!near_span) continue;
+          const bool on_br = (me.y >= br.span_lo && me.y <= br.span_hi);
+          const bool want = on_br || (me.y < br.span_lo && q.goal_y > br.span_lo + CELL) ||
+              (me.y > br.span_hi && q.goal_y < br.span_hi - CELL);
+          if (want) { bridge_horiz = false; have_bridge_axis = true; break; }
+        }
+      }
+    }
+
+    // Choose lead intercept tick along future_traj[main] considering enemy motion (Sol REVIEW_N3 P1-1).
+    int lead_h = static_cast<int>(pre);
+    if (dash_start) {
+      lead_h = static_cast<int>(iclamp(cf.dash_pre + max_travel + pre, 1LL,
+          static_cast<i64>(OppPredictor::FUTURE_H)));
+      for (int tr = 1; tr <= max_travel; ++tr) {
+        if (dash_windup + tr >= H) break;
+        const int h = static_cast<int>(iclamp(cf.dash_pre + tr + pre, 1LL,
+            static_cast<i64>(OppPredictor::FUTURE_H)));
+        const OppFuturePoint& pt = q.pred.future_traj[q.main][h];
+        const i64 ox = (pt.valid && pt.alive) ? pt.x : op.x;
+        const i64 oy = (pt.valid && pt.alive) ? pt.y : op.y;
+        if (ilen(ox - pre_x, oy - pre_y) <= tr * cf.dash_v + dash_slide + safe_reach) {
+          lead_h = h;
+          break;
+        }
+      }
+    }
+    const OppFuturePoint& lead_pt = q.pred.future_traj[q.main][lead_h];
     const Vec2 intercept = (lead_pt.valid && lead_pt.alive)
-        ? Vec2{lead_pt.x - me.x, lead_pt.y - me.y} : direct;
+        ? Vec2{lead_pt.x - pre_x, lead_pt.y - pre_y} : direct;
     const i64 angle = iatan2(intercept.y, intercept.x);
     Vec2 aims[4]{};
     if (dash_start) {
@@ -4641,21 +4695,74 @@ struct SearchController {
     const Dart& md = q.o.my_dart();
     const bool real_dart = dart_flying(root.d[q.opp].st);
     const Action walking = move({walk.mx, walk.my});
-    const int dash_windup = static_cast<int>(cf.dash_pre);
     double batch_score = best_score;
     Action batch_best = best;
     bool batch_ok = true;
+    Vec2 seen_dir[4]{};
+    int seen_travel[4]{};
+    int seen_n = 0;
     for (int k = 0; k < max_k; ++k) {
       if (emergency_stop(q.bg)) { batch_ok = false; break; }
-      const Vec2 dir = norm_move(aims[k].x, aims[k].y, UNIT);
+      Vec2 dir = norm_move(aims[k].x, aims[k].y, UNIT);
       const bool dash = dash_start;
       Plan plan{attack(walking, A_MELEE, dir), walking, -1};
+      int chosen_travel = -1;
       if (dash) {
+        // Strict bridge-axis projection: zero lateral component on forced_bridge (Sol REVIEW_N3 P1-2).
+        if (q.forced_bridge) {
+          if (!have_bridge_axis) {
+            if (forbid_oblique) continue;
+          } else if (bridge_horiz) {
+            if (aims[k].x == 0) continue;
+            dir = Vec2{aims[k].x > 0 ? UNIT : -UNIT, 0};
+          } else {
+            if (aims[k].y == 0) continue;
+            dir = Vec2{0, aims[k].y > 0 ? UNIT : -UNIT};
+          }
+        }
+        // Per-direction trajectory-aware dash cancel timing (Sol REVIEW_N3 P1-1).
+        int best_tr = 1;
+        i64 best_dist = (1LL << 60);
+        bool hit_safe = false;
+        for (int tr = 1; tr <= max_travel; ++tr) {
+          if (dash_windup + tr >= H) break;
+          const i64 move_dist = tr * cf.dash_v + dash_slide;
+          const i64 mx_imp = pre_x + rdiv(dir.x * move_dist, UNIT);
+          const i64 my_imp = pre_y + rdiv(dir.y * move_dist, UNIT);
+          const int h = static_cast<int>(iclamp(cf.dash_pre + tr + pre, 1LL,
+              static_cast<i64>(OppPredictor::FUTURE_H)));
+          const OppFuturePoint& pt = q.pred.future_traj[q.main][h];
+          const i64 ox = (pt.valid && pt.alive) ? pt.x : op.x;
+          const i64 oy = (pt.valid && pt.alive) ? pt.y : op.y;
+          const i64 d_imp = ilen(ox - mx_imp, oy - my_imp);
+          if (d_imp <= safe_reach) {
+            best_tr = tr;
+            hit_safe = true;
+            break;
+          }
+          if (!hit_safe && d_imp < best_dist) {
+            best_dist = d_imp;
+            best_tr = tr;
+          }
+        }
+        chosen_travel = best_tr;
+        bool dup = false;
+        for (int s = 0; s < seen_n; ++s) {
+          if (seen_dir[s].x == dir.x && seen_dir[s].y == dir.y && seen_travel[s] == chosen_travel) {
+            dup = true;
+            break;
+          }
+        }
+        if (dup) continue;
+        seen_dir[seen_n] = dir;
+        seen_travel[seen_n] = chosen_travel;
+        ++seen_n;
+
         plan.start = attack(move(dir), A_DASH, dir);
         if (!can_land_dash(q, plan.start)) continue;
-        plan.timed_melee = dash_windup + dash_travel;
+        plan.timed_melee = dash_windup + chosen_travel;
         plan.dash_cancel = true;
-        if (plan.timed_melee >= H || dash_travel >= cf.dash_t) continue;
+        if (plan.timed_melee >= H || chosen_travel >= cf.dash_t) continue;
       }
       const int settle = static_cast<int>(imin(32LL, (dash ? plan.timed_melee : 0) +
           pre + (slash ? cf.slash_post : cf.kick_post)));

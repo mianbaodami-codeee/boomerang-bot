@@ -288,7 +288,47 @@
    - **vs MIT `gpt-6.2-astra`（36 局）**：**W7 D0 L29**，worst **`6.60 ms`**（开阔四图 `5/24`：`twinlakes 1/6, yinyang 1/6, stonecircle 2/6, skybridge 1/6`；保护两图 `ruins 0/6, icefloes 2/6` 属本机 `v0.6` 时钟漂移，实际以教练机背靠背为准）。
 
 ### 如实标注与续接点
-- **如实备注**：对位 `v0.8n1c` 取得 `17W 8D 11L`（`twinlakes 3-2-1`、`skybridge 2-3-1`），但对位 `v0.8n2` 在 `skybridge` 仍为 `0W 6D 0L`——主因是天桥相持距离多在 4.5–6.5 m（超出冲刺斩射程 4.5 m），且双持镖对峙下 `parry_probability = 0.75` 导致 `search_throw_open_det` 长期哑火。
-- **下一步候选单机制**：① 审计第 6 条（`advance_open_det` 修正“我方先击杀、续推 2 步假落坑被误判平局”，直接解开桥面/湖岸一换零终结）；② Sol `REVIEW_N1C.md` P2-4（A2 严格配额不越界）+ P2-6（短移动向量释放点归一化 194 mm 误差，精准命中 `skybridge` 桥头短向量）+ P2-7（对手捡回镖后格挡奖励误算）。等待教练对 `v0.8n2` / `v0.8n3` 的背靠背 Gate 2 反馈后按优先度推进。
+- **晋级与续接**：`v0.8n3-neon`（`f45182b`）经教练 Gate 2 实测晋级为新施工平台（vs 官方 `astra` **8/36**，开阔 **4/24**、残局 **4/12**、最坏步 **6.3 ms**、0 故障，相对同场 `v0.6` `6/36` 总分 `+2`、开阔 `+2`、残局持平；H2H vs `n1c` `11W 13D 12L`）。按教练批复，先合入下方纯修错提交 **`v0.8n3b-neon`**（只修 Sol `REVIEW_N3.md` P1-1 & P1-2），不叠新机制，待 Gate 2 验收后再推进 `AUDIT_N3` 第 5 项（终局语义）与影子配对复评。
+
+---
+
+## 平台修错：`v0.8n3b-neon`（修齐 Sol `REVIEW_N3.md` P1-1 & P1-2，纯修错不叠新机制）
+
+### 改动内容（仅改 M6 开阔路径 `search_melee_open_det`，M1–M5 与保护四函数零改动）
+1. **修 P1-1（后撤目标冲刺取消时机）**：
+   - 不再在读取未来轨迹前按静态根距计算单一 `dash_travel`；改为先按 `cf.*` 累加 `dash_pre` 前摇减速后的起冲点 `(pre_x, pre_y)` 与惯性滑行距 `dash_slide`，对每个候选冲刺方向 `dir` 枚举 `travel = 1 .. cf.dash_t - 1`，将沿 `dir` 的落点 `(mx_imp, my_imp)` 与 `future_traj[main][dash_pre + travel + pre]` 比对，选最早落入 `safe_reach = reach - cf.run_v`（或末距最小）的 `travel`；同时动态选取 `aims[0]` 的领先拦截步 `lead_h`，并对完全相同的 `(dir, travel)` 去重（消除 `intercept == direct` 重复模拟）。
+2. **修 P1-2（天桥分支严格桥轴投影，禁止斜向冲刺）**：
+   - 当 `dash_start && q.forced_bridge` 时，查询 `query_bridge_control` 的 `out_forbid_oblique_dash` 并匹配 `q.mi.bridges` 当前有效桥轴（水平桥仅留 `(±UNIT, 0)`、竖直桥仅留 `(0, ±UNIT)`），将候选冲刺方向严格投影至桥轴（零横向分量）；若未匹配桥轴且 `forbid_oblique == true` 则直接跳过冲刺。
+- **预期影响**：修复对后撤目标冲刺挥空、消除天桥窄廊 7° 斜向冲刺风险；保护图与残局帧零改动。
+
+### 冻结区与源码校验
+- 文件体积：**217,190 字节**（`<= 262,144` 上限）。
+- 逐字节一致性（相对 `e85e931`）：
+  - `M1–M3`（第 2–1148 行）：**100% 一致**
+  - `M1–M5`（第 2–3147 行）：**100% 一致**
+  - 保护路径四大函数 `SearchController::advance`、`movement_search`、`search_melee`、`search_throw`：**全部 100% 逐字节一致**。
+  - 相对 `f45182b`（`n3`）的全部代码改动均局限于 `search_melee_open_det` 单函数内。
+
+### Gate 1 实测结果（全部真实运行，原样回报）
+
+1. **线上同款参数编译**：`g++ -std=c++17 -O2 -static -s -ftemplate-depth=128 -fconstexpr-depth=128 -fconstexpr-ops-limit=10000000 -fmax-errors=20 -fno-diagnostics-show-caret -Werror=return-type player.cpp` —— **零错误零警告通过**。
+2. **延迟门单测**：`Gate OK; throw=100, 104=(0,0), 105=(0,1000), off=(0,0)` —— **通过**。
+3. **全 6 图 + 未知图 + `REVIEW_N1C` P1/P2-5 单测**：`ALL6+P1+P2-5 OK; stonecircle_open=1 unknown_prot=1 open_soft_100ns=62000 disarm_ok=(1,2200) disarm_at_cap=0` —— **通过**。
+4. **Sol `REVIEW_N3.md` P1-1 & P1-2 裁判夹具回归单测**（`/tmp/test_n3_p1.cpp`）：
+   - **P1-1**（平地 `(6000,6250)` 静止 vs `(8500,6250)` `+250 mm/步` 后撤）：`P1-1 result: act=3 (A_DASH) dir=(1000,0) score=82900` —— **通过**（自动选 `travel=3` 在第 7 步 `1250 mm` 处 `K_SLASH` 击杀）。
+   - **P1-2**（官方天桥 `(4500,5800)` vs `(1250,5400)` 静止）：`P1-2 result: forced_bridge=1 forbid_oblique=1 act=0 dir=(0,0) score=-1000` —— **通过**（严格轴向投影至 `(-1000,0)` 后不再发出斜向 `(-993,-122)` 冲刺）。
+5. **官方 `play.py --preflight`**（10 ms 限额）：
+   - `twinlakes` (`seed=11011`)：**42 步 KO 胜**；第 0 步 **29.6 ms**，其余步最慢 **5.2 ms** / p99 **5.2 ms**，故障 **0**。
+   - `icefloes` (`seed=17171`)：**69 步 KO 胜**；第 0 步 **33.2 ms**，其余步最慢 **5.2 ms** / p99 **5.2 ms**，故障 **0**。
+6. **`-DSTEP6_DIAG` 安静环境确定性复验**（`twinlakes 11011` vs MIT `astra`，连跑 2 遍）：
+   - 两遍整份回放 **100% 逐字节一致**（`91` 步 vs `91` 步，L，`arena_max_ms = 6.6 / 6.7`，`cpu_avg = 3.95 / 3.93 ms`，`cpu_max = 6.53 / 6.54 ms`，`sim_max = 1420`，`fuse62 = 13/91`）。
+7. **本地 3×36 局参考对照（全 108 局 0 故障，最慢步 `6.70 ms`）**：
+   - **vs `v0.8n1c` H2H（36 局）**：**W17 D5 L14（+3 净胜）**，worst **`6.70 ms`**（`twinlakes 3W 2D 1L, yinyang 2W 0D 4L, stonecircle 2W 2D 2L, skybridge 4W 1D 1L, ruins 4W 0D 2L, icefloes 2W 0D 4L`；开阔四图 `11W 5D 8L`）。
+   - **vs `v0.8n3` H2H（36 局）**：**W13 D9 L14**，worst **`6.60 ms`**（`twinlakes 1W 4D 1L, yinyang 2W 0D 4L, stonecircle 2W 2D 2L, skybridge 2W 3D 1L, ruins 2W 0D 4L, icefloes 4W 0D 2L`；`skybridge` 对位 `n3` 占优 `2W 3D 1L`）。
+   - **vs MIT `gpt-6.2-astra`（36 局）**：**W7 D0 L29**，worst **`6.70 ms`**（开阔四图 `4/24`：`twinlakes 1/6, yinyang 1/6, stonecircle 2/6, skybridge 0/6`；保护两图 `ruins 2/6, icefloes 1/6`）。
+
+### 续接点（停码待判）
+- 当前 `v0.8-neon` HEAD 为 **`v0.8n3b-neon`**，等待教练 Gate 2 验收；第 2 步（`AUDIT_N3` 第 5 项终局语义）与第 3 步（影子配对复评）暂不启动，等本步 Gate 2 判定落地后再议。
+
 
 
