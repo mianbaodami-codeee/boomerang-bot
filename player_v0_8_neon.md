@@ -74,5 +74,41 @@
      1. 本地 `ruins + icefloes` 合计 `5/12`（同基线 `v0.6` 在本机对 MIT `astra` 为 `4/12`），`icefloes` 稳定保持 `4/6`；`twinlakes`/`yinyang` 较 `v0.6` 少胜 3 局，反映仅改确定性预算在未加强进攻逻辑前会小幅波动，实际门限以教练本地对官方 `astra`（`ruins 5/6 + icefloes 4/6 = 9/12` 口径）Gate 2 实测为准。
      2. 在本机满载步（~1,500 `sim_steps`）仍有个别帧触及 `5.80 ms` soft / `6.30 ms` hard 应急熔断（`ruins` 顺序峰值 `6.40 ms`）；按本机→教练慢机放大比例推算，教练机可能贴近 ~8.5–9.0 ms 或更早触发应急 CPU 熔断，若教练 Gate 2 慢机最坏步偏高，增量②将同步微调 `DET_CAP_*`（如降 ~10%）。
 
+---
+
+## 增量②：`v0.8n2-neon`（开阔图 `search_melee` 冲刺斩瞄准与滑行时机修复）
+
+### 改动内容（严格单变量，仅 M6 `search_melee`，门控于 `!q.in_endgame && dash_start`）
+1. **修复冲刺斩瞄准缺陷**：原 `v0.6`/`v0.8n1` 在 `dash_start == true`（`enemy_dist > reach + run_v`，步行近战必空）时，仅对 `k=2,3`（`angle ± 26°` 偏角）启用冲刺，浪费 `k=0,1` 给必空步行斩且从未评估直冲对手/拦截点的冲刺斩。现门控在 `!q.in_endgame && dash_start` 时，4 个候选均启用冲刺，瞄准改为 **`dash_intercept`（主世界落地步拦截点）、`direct`（防对手刹车/折返）、`dash_ang ± 14°`**。
+2. **动态冲刺前摇滑行距 `dash_slide` 与拦截步号对齐**：按 `cf.dash_v`、`cf.acc`、`pre`（零硬编码）精确计算冲刺取消进近战前摇期间的惯性滑行距，据此求取 `travel`（避免多冲 1 步越过目标或增加暴露帧），并以 `dash_windup + est_travel + pre`（夹紧至 `OppPredictor::FUTURE_H`）查询主世界未来轨迹 `future_traj`。
+3. **残局等价保证**：当 `q.in_endgame == true` 或 `!dash_start` 时完全走回 `v0.8n1` / `v0.6` 原路径，不改 M5 评估与预算上限。
+- **预期影响**：主要影响 **`twinlakes`、`yinyang`、`stonecircle`** 的中近距冲刺斩/冲刺踢转化；`ruins + icefloes` 残局保持严格等价。
+
+### 冻结区与源码校验
+- 文件体积：**175,819 字节**（`<= 262,144` 上限，4,510 行）。
+- 逐字节一致性：`M1–M3`（第 2–1148 行）与 `e85e931` **100% 一致**；`M1–M5`（第 2–3147 行）与 `e85e931` **100% 一致**。
+
+### Gate 1 实测结果（全部真实运行，原样回报）
+
+1. **线上同款参数编译**：`g++ -std=c++17 -O2 -static -s -ftemplate-depth=128 -fconstexpr-depth=128 -fconstexpr-ops-limit=10000000 -fmax-errors=20 -fno-diagnostics-show-caret -Werror=return-type player.cpp` —— **零错误零警告通过**。
+2. **延迟门单测**：`Gate OK; throw=100, 104=(0,0), 105=(0,1000), off=(0,0)` —— **通过**。
+3. **官方 `play.py --preflight`**（10 ms 限额）：
+   - `twinlakes` (`seed=11011`)：53 步 KO 胜；第 0 步 **31.5 ms**，其余步最慢 **6.0 ms** / p99 **6.0 ms**，故障 **0**。
+   - `icefloes` (`seed=17171`)：69 步 KO 胜；第 0 步 **35.3 ms**，其余步最慢 **6.4 ms** / p99 **6.4 ms**，故障 **0**。
+4. **`-DSTEP6_DIAG` 确定性复验**（`twinlakes 11011` vs MIT `astra`，连跑 2 遍）：
+   - 两遍整份回放 **100% 逐字节一致**（149 步 L，`max_ms = 6.4`）；逐阶段均值/最大：M3+M4 `157.3/174`、A1 `292.9/615`、A2 `509.3/821`、近战 `71.9/448`、出镖 `13.6/558`、总计 `1044.9/1472`、线程 CPU `3.54/6.34 ms`。
+5. **本地参考对照 vs MIT `gpt-6.2-astra`（36 局，6 图 × 3 种子 × 双座）**：
+   - `v0.8n1` 基座：`W6 D0 L30`（`twinlakes 0/6, yinyang 0/6, stonecircle 1/6, skybridge 0/6, ruins 1/6, icefloes 4/6`），worst `6.70 ms`，0 故障。
+   - **`v0.8n2-neon` 实测**：**W8 D0 L28**（**+2 胜**，均在开阔图），**0 故障**，worst **`6.40 ms`**：
+     - `twinlakes`: **`1W 0D 5L`**（`+1`，`max 6.40 ms`）
+     - `yinyang`: **`1W 0D 5L`**（`+1`，`max 6.30 ms`）
+     - `stonecircle`: `1W 0D 5L`（`max 6.30 ms`）
+     - `skybridge`: `0W 0D 6L`（`max 6.40 ms`）
+     - `ruins`: `1W 0D 5L`（`max 6.30 ms`，6 局步数与 `v0.8n1` 完全一致）
+     - `icefloes`: `4W 0D 2L`（`max 6.30 ms`，6 局步数与 `v0.8n1` 完全一致）
+   - **如实备注**：① `preflight` 中 `icefloes` 最慢步升至 `6.4 ms`（仍继承自 `n1` 的 `DET_CAP_HARD=1520` / `cpu_hard=6.3ms`），若教练机对 `n1` 反馈慢机超时风险或基座未达 `9/36 & 9/12`，下一提交优先回调基座预算再推增量③；② 本机对照仅作本地参考，以教练机官方 `astra` Gate 2 数据为准。
+
 ### 续接点
-- 当前代码位于 `v0.8-neon`，下一步直接从 `v0.8n1` 推进 **增量② `v0.8n2-neon`（开阔图 `search_melee` 冲刺斩瞄准修复 + 盲窗接近压迫）**。
+- 当前已推分支 `v0.8-neon` 最新提交为 **`v0.8n2-neon`**（增量②）。
+- 下一步：等待教练机 `n1` / `n2` Gate 2 反馈；若基座预算需回调则先校准，达标后推进 **增量③ `v0.8n3-neon`（非残局两段式出镖筛选 + 回程弧视野与全弧定价，打破双方持镖格挡死锁）**。
+

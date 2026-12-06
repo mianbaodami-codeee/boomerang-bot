@@ -1,4 +1,4 @@
-// Boomerang 1v1 Bot — v0.8n1-neon (Neon Inc 1: Deterministic Step-Budget Baseline & in_endgame Gate)
+// Boomerang 1v1 Bot — v0.8n2-neon (Neon Inc 2: Open-Map Dash-Slash Aim & Slide-Timing Fix)
 // Team: Antigravity (Carbon: Strategy & Search) x Codex (Astra + Sol: Implementation & Perf)
 // Implemented Units:
 //   [COMPLETE / FROZEN] M1: Core Types, Fast Integer Geometry, Action Sanitizer & Dual BudgetGuard
@@ -4197,23 +4197,50 @@ struct SearchController {
     const Vec2 direct{op.x - me.x, op.y - me.y};
     const Vec2 intercept = first.valid ? Vec2{first.x - me.x, first.y - me.y} : direct;
     const i64 angle = iatan2(intercept.y, intercept.x);
-    const Vec2 aim[4] = {direct, intercept,
-        {Game::icos_face(angle + 2600), Game::isin_face(angle + 2600)},
-        {Game::icos_face(angle - 2600), Game::isin_face(angle - 2600)}};
     const double* w = q.pred.world_w[q.pred.cur_ctx];
     const Dart& md = q.o.my_dart();
     const bool real_dart = dart_flying(root.d[q.opp].st);
     const Action walking = move({walk.mx, walk.my});
     const int dash_windup = static_cast<int>(cf.dash_pre);
+    const bool open_dash_fix = !q.in_endgame && dash_start;
+    i64 dash_slide = 0;
+    Vec2 dash_intercept = intercept;
+    if (open_dash_fix) {
+      i64 sv = cf.dash_v;
+      for (i64 s = 0; s < pre && sv > 0; ++s) {
+        sv = imax(0LL, sv - cf.acc);
+        dash_slide += sv;
+      }
+      const i64 est_gap = imax(0LL, q.enemy_dist - reach + 300 - dash_slide);
+      const int est_travel = static_cast<int>(iclamp((est_gap + cf.dash_v - 1) / imax(1LL, cf.dash_v),
+          1LL, imax(1LL, cf.dash_t - 1)));
+      const int dash_hit_h = static_cast<int>(iclamp(static_cast<i64>(dash_windup + est_travel) + pre,
+          pre, static_cast<i64>(OppPredictor::FUTURE_H)));
+      const OppFuturePoint& dash_pt = q.pred.future_traj[q.main][dash_hit_h];
+      if (dash_pt.valid && dash_pt.alive) dash_intercept = {dash_pt.x - me.x, dash_pt.y - me.y};
+    }
+    const i64 dash_ang = iatan2(dash_intercept.y, dash_intercept.x);
+    Vec2 aim[4] = {direct, intercept,
+        {Game::icos_face(angle + 2600), Game::isin_face(angle + 2600)},
+        {Game::icos_face(angle - 2600), Game::isin_face(angle - 2600)}};
+    if (open_dash_fix) {
+      aim[0] = dash_intercept;
+      aim[1] = direct;
+      aim[2] = {Game::icos_face(dash_ang + 1400), Game::isin_face(dash_ang + 1400)};
+      aim[3] = {Game::icos_face(dash_ang - 1400), Game::isin_face(dash_ang - 1400)};
+    }
     for (int k = 0; k < 4 && !attack_stop(q.bg); ++k) {
       const Vec2 dir = norm_move(aim[k].x, aim[k].y, UNIT);
-      const bool dash = dash_start && k >= 2;
+      const bool dash = open_dash_fix ? true : (dash_start && k >= 2);
       Plan plan{attack(walking, A_MELEE, dir), walking, -1};
       if (dash) {
         plan.start = attack(move(dir), A_DASH, dir);
         if (!can_land_dash(q, plan.start)) continue;
-        const i64 gap = imax(0LL, q.enemy_dist - reach + cf.run_v / 2);
-        const int travel = static_cast<int>(iclamp((gap + cf.dash_v - 1) / cf.dash_v, 1LL,
+        const i64 target_dist = (open_dash_fix && k == 0) ? ilen(dash_intercept.x, dash_intercept.y) : q.enemy_dist;
+        const i64 gap = open_dash_fix
+            ? imax(0LL, target_dist - reach + 300 - dash_slide)
+            : imax(0LL, q.enemy_dist - reach + cf.run_v / 2);
+        const int travel = static_cast<int>(iclamp((gap + cf.dash_v - 1) / imax(1LL, cf.dash_v), 1LL,
             imax(1LL, cf.dash_t - 1)));
         plan.timed_melee = dash_windup + travel;
         plan.dash_cancel = true;
