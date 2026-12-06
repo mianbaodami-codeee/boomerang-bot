@@ -3268,7 +3268,7 @@ struct SearchController {
   static constexpr int H = 14, L1 = 4, DEEP_H = 27, THROW_H = 28;
   static constexpr int MAX_A1 = 40, MAX_BEAM = 8, RAY_H = DEEP_H + 2;
 
-  enum class Response { Model, Left, Right, Coast, Counter, CounterLate };
+  enum class Response { Model, Left, Right, Coast, DashEscape, Counter, CounterLate };
 
   struct Plan {
     Action start{};
@@ -3351,6 +3351,7 @@ struct SearchController {
     bool committed_windup = false;
     Action windup_move{};
     int pull_side = 0;
+    bool attack_priority = false;
     Vec2 guide{};
     const int* nav = nullptr;
     ThreatFrame phantom[RAY_H]{};
@@ -3367,6 +3368,7 @@ struct SearchController {
   int last_a1_sim = 0, last_a2_sim = 0, last_deep_sim = 0;
   int last_melee_sim = 0, last_throw_sim = 0, last_recall_sim = 0;
   int last_throw_dirs = 0, last_throw_trials = 0;
+  bool last_attack_priority = false;
   i64 tracked_obs_t = -1, last_evasion_throw = -1, tracked_x = 0, tracked_y = 0;
   i64 committed_throw = -1;
   Action committed_move{};
@@ -3413,6 +3415,11 @@ struct SearchController {
         reverse_dash[edge.to_cell].push_back({from, edge.valid_until_wave});
       }
     }
+  }
+
+  static bool prioritize_kills(MapKind kind) {
+    return kind == MAP_TWINLAKES || kind == MAP_YINYANG ||
+        kind == MAP_STONECIRCLE || kind == MAP_SKYBRIDGE;
   }
 
   static Action move(Vec2 v) {
@@ -3640,7 +3647,7 @@ struct SearchController {
       }
     }
     Action a = route_action(q, p, q.wave);
-    if (a.act == A_DASH && !can_land_dash(q, a)) {
+    if (a.act == A_DASH && !can_land_dash(q, q.o.me(), q.o.t, a)) {
       const CellSafety& cell = mi.cell_safe(q.wave, q.root_cell % mi.nx, q.root_cell / mi.nx);
       a = move(norm_move(cell.anc_x - p.x, cell.anc_y - p.y, UNIT));
     }
@@ -3880,7 +3887,17 @@ struct SearchController {
         const bool alternate = response == Response::Left || response == Response::Right;
         const bool close = ilen(thrown.x - op.x, thrown.y - op.y) <=
             cf.slash_reach + imin(cf.slash_pre, 4LL) * imax(cf.dart_v, cf.ret_v);
-        if (alternate && close) {
+        if (response == Response::DashEscape && close) {
+          const Action natural = q.pred.opp_policy(world, g, q.gi, q.mi, issue, false, &q.bg);
+          const int side = q.left_share >= 0.5 ? 1 : -1;
+          const Action lateral = lateral_response(g, me, opp, natural, side);
+          acts[opp] = lateral;
+          if (op.cd == 0 && (lateral.mx != natural.mx || lateral.my != natural.my)) {
+            const Vec2 axis = norm_move(lateral.mx, lateral.my, UNIT);
+            const Action dash = attack(lateral, A_DASH, axis);
+            if (can_land_dash(q, op, g.t, dash)) acts[opp] = dash;
+          }
+        } else if (alternate && close) {
           const Action natural = q.pred.opp_policy(world, g, q.gi, q.mi, issue, false, &q.bg);
           // Preserve the world's normal movement when the dart misses this local threat tube.
           acts[opp] = lateral_response(g, me, opp, natural, response == Response::Left ? 1 : -1);
@@ -3981,13 +3998,12 @@ struct SearchController {
     return result;
   }
 
-  static bool can_land_dash(const Turn& q, const Action& a) {
+  static bool can_land_dash(const Turn& q, const Player& who, i64 issue, const Action& a) {
     const Config& cf = q.gi.cfg;
-    const Player& me = q.o.me();
-    i64 x = me.x, y = me.y, vx = me.vx, vy = me.vy;
+    i64 x = who.x, y = who.y, vx = who.vx, vy = who.vy;
     for (i64 h = 0; h < cf.dash_pre + cf.dash_t; ++h) {
       if ((h & 15) == 15 && q.bg.hard_stop()) return false;
-      const i64 t = q.o.t + h;
+      const i64 t = issue + h;
       const Map& map = *q.mi.wave_maps[q.mi.fallen_waves_at(cf, t)];
       if (h < cf.dash_pre) {
         i64 ax = -vx, ay = -vy;
@@ -4061,7 +4077,7 @@ struct SearchController {
       auto add_dash = [&](Vec2 direction) {
         if (ndash >= 12 || !TurnClock::can_start(q.bg) || (!direction.x && !direction.y)) return;
         const Action a = attack(move(direction), A_DASH, direction);
-        if (!can_land_dash(q, a)) return;
+        if (!can_land_dash(q, q.o.me(), q.o.t, a)) return;
         const int before = n;
         add(a, move(direction));
         ndash += n != before;
@@ -4354,7 +4370,7 @@ struct SearchController {
     last_deep_sim += q.bg.sim_steps - start;
   }
 
-  static constexpr int MAX_FAN = 37, MAX_LANES = 9, MAX_SHOTS = MAX_FAN + (MAX_LANES - 1) * 18;
+  static constexpr int MAX_FAN = 37, MAX_LANES = 11, MAX_SHOTS = MAX_FAN + (MAX_LANES - 1) * 18;
 
   struct ShotLane {
     Action approach{};
@@ -4390,6 +4406,66 @@ struct SearchController {
       move_body(map, cf.body_r, x, y, vx, vy);
     }
     return {x, y};
+  }
+
+  // Evaluate launch points reached by a short diagonal approach, including newly open wall gaps.
+  static int flank_release_delay(const Turn& q, const Action& approach, const Action& launch,
+      int ready, int turn) {
+    const Config& cf = q.gi.cfg;
+    const double* w = q.pred.world_w[q.pred.cur_ctx];
+    const i64 avg_speed = imax(cf.dart_vmin, cf.dart_v - 2 * cf.dart_dec);
+    const int flight = static_cast<int>(iclamp(rdiv(q.enemy_dist, avg_speed), 1LL, 12LL));
+    int best_delay = -1;
+    double best = 0.0;
+    int last = -1;
+    for (int candidate : {2, 4, 6}) {
+      if (!TurnClock::can_start(q.bg)) break;
+      const int delay = imax(candidate, ready);
+      if (delay == last) continue;
+      last = delay;
+      const ShotLane lane{approach, launch, {}, delay, turn};
+      const Vec2 origin = predicted_throw_origin(q, lane);
+      const i64 release_t = q.o.t + delay + cf.throw_pre;
+      const Map& map = *q.mi.wave_maps[q.mi.fallen_waves_at(cf, release_t)];
+      if (cell_of_point(cf, map, origin.x, origin.y, release_t) == C_PIT ||
+          circle_hits_wall(map, cf.body_r, origin.x, origin.y)) continue;
+      const int impact = static_cast<int>(imin(OppPredictor::FUTURE_H, delay + cf.throw_pre + flight));
+      double score = -0.035 * delay;
+      for (int model = 0; model < W_PROB_N; ++model) {
+        const OppFuturePoint& aim = q.pred.future_traj[model][impact];
+        if (!aim.valid || !aim.alive ||
+            ilen(aim.x - origin.x, aim.y - origin.y) > cf.range + cf.body_r + cf.dart_r ||
+            wall_between(map, origin.x, origin.y, aim.x, aim.y)) continue;
+        const bool opened = wall_between(map, q.o.me().x, q.o.me().y, aim.x, aim.y);
+        score += w[model] * (opened ? 1.35 : 1.0);
+      }
+      if (score > best) {
+        best = score;
+        best_delay = delay;
+      }
+    }
+    return best_delay;
+  }
+
+  static Vec2 clip_lateral_lead(const Turn& q, const OppFuturePoint& p,
+      Vec2 direction, int steps, i64 tick) {
+    const Config& cf = q.gi.cfg;
+    Vec2 end{p.x, p.y};
+    i64 vx = p.vx, vy = p.vy;
+    for (int k = 0; k < steps; ++k) {
+      i64 ax = rdiv(direction.x * cf.run_v, UNIT) - vx;
+      i64 ay = rdiv(direction.y * cf.run_v, UNIT) - vy;
+      cap_len(ax, ay, cf.acc);
+      vx += ax;
+      vy += ay;
+      i64 x = end.x, y = end.y;
+      const i64 t = tick + k;
+      const Map& map = *q.mi.wave_maps[q.mi.fallen_waves_at(cf, t)];
+      move_body(map, cf.body_r, x, y, vx, vy);
+      if (cell_of_point(cf, map, x, y, t) == C_PIT) break;
+      end = {x, y};
+    }
+    return end;
   }
 
   static int build_aim_fan(const Turn& q, const ShotLane& lane, i64* angles, int capacity) {
@@ -4444,10 +4520,24 @@ struct SearchController {
         const Vec2 normal = norm_move(-y, x, UNIT);
         const i64 dodge = h >= earliest_reaction && b.st == S_FREE
             ? imin(4 * cf.run_v, (h - earliest_reaction + 1) * cf.run_v) : hit_r / 2;
-        edge_angles[edge_count++] = iatan2(y + rdiv(normal.y * dodge, UNIT),
-            x + rdiv(normal.x * dodge, UNIT));
-        edge_angles[edge_count++] = iatan2(y - rdiv(normal.y * dodge, UNIT),
-            x - rdiv(normal.x * dodge, UNIT));
+        if (q.attack_priority && b.st == S_FREE && h >= earliest_reaction) {
+          // Advance lateral intent from the first legal reaction snapshot. The aim
+          // fan stays on reachable sides of pits and walls at the intercept tick.
+          const int reaction = static_cast<int>(imax(earliest_reaction, h - 3));
+          const OppFuturePoint& before = q.pred.future_traj[w][reaction];
+          const OppFuturePoint& start = before.valid && before.alive ? before : a;
+          const int steps = static_cast<int>(h - reaction + 1);
+          const Vec2 left_end = clip_lateral_lead(q, start, normal, steps, q.o.t + reaction);
+          const Vec2 right_end = clip_lateral_lead(q, start, {-normal.x, -normal.y},
+              steps, q.o.t + reaction);
+          edge_angles[edge_count++] = iatan2(left_end.y - origin.y, left_end.x - origin.x);
+          edge_angles[edge_count++] = iatan2(right_end.y - origin.y, right_end.x - origin.x);
+        } else {
+          edge_angles[edge_count++] = iatan2(y + rdiv(normal.y * dodge, UNIT),
+              x + rdiv(normal.x * dodge, UNIT));
+          edge_angles[edge_count++] = iatan2(y - rdiv(normal.y * dodge, UNIT),
+              x - rdiv(normal.x * dodge, UNIT));
+        }
         const double priority = weights[w] * (h < earliest_reaction ? 1.25 : 1.0);
         sum_x += priority * x;
         sum_y += priority * y;
@@ -4594,12 +4684,21 @@ struct SearchController {
     const Action follow = plan.follow;
     ShotScore stress{};
     const Response sides[3] = {Response::Left, Response::Right, Response::Coast};
+    const bool test_dash = q.attack_priority && q.gi.cfg.dash_v > 0 &&
+        q.pred.world_now[q.second].p[q.opp].cd <= plan.throw_at + q.gi.cfg.delay + 4;
+    const double walk_mass = test_dash ? 0.84 : 1.0;
     const double mix[3] = {0.39 * q.left_share, 0.39 * (1.0 - q.left_share), 0.61};
     for (int i = 0; i < 3; ++i) {
       Path evade = root_path(q, q.main);
       advance(q, evade, q.main, plan, follow, horizon, true, sides[i]);
       if (evade.incomplete) return false;
-      stress.add(q, evade, q.main, mix[i]);
+      stress.add(q, evade, q.main, mix[i] * walk_mass);
+    }
+    if (test_dash) {
+      Path evade = root_path(q, q.second);
+      advance(q, evade, q.second, plan, follow, horizon, true, Response::DashEscape);
+      if (evade.incomplete) return false;
+      stress.add(q, evade, q.second, 1.0 - walk_mass);
     }
     const double robust_hit = 0.78 * shot.hit + 0.22 * stress.hit;
     if (robust_hit < gate || shot.loss > 0.30 || stress.loss > 0.65) return false;
@@ -4659,6 +4758,20 @@ struct SearchController {
       add_lane(strafe_left, step_in, imax(4, ready), 1);
       add_lane(strafe_right, step_in, imax(4, ready), -1);
       add_lane(base, step_in, imax(6, ready), 0);
+      if (q.attack_priority) {
+        for (const int side : {-1, 1}) {
+          const Vec2 tangent = side > 0 ? left : right;
+          const Vec2 diagonal = norm_move(tangent.x + toward.x / 2, tangent.y + toward.y / 2, UNIT);
+          const Action approach = move(diagonal);
+          const Action launch = move(tangent);
+          const int delay = flank_release_delay(q, approach, launch, ready, side);
+          if (delay >= 0) add_lane(approach, launch, delay, side);
+        }
+      }
+    } else if (q.attack_priority) {
+      // Time the shot along the bridge axis and allow braking during the windup.
+      add_lane(base, Action{}, imax(2, ready), 0);
+      add_lane(base, base, imax(4, ready), 0);
     }
 
     Aim list[MAX_SHOTS]{};
@@ -4872,6 +4985,7 @@ struct SearchController {
     }
     last_a1_sim = last_a2_sim = last_deep_sim = last_melee_sim = last_throw_sim = last_recall_sim = 0;
     last_throw_dirs = last_throw_trials = 0;
+    q.attack_priority = prioritize_kills(mi.kind);
     q.left_share = estimate_evasion(q);
     if (committed_throw >= 0 && committed_throw == throw_issue) {
       q.committed_windup = o.me().st == S_THROW;
@@ -4888,9 +5002,13 @@ struct SearchController {
     const bool throw_window = near && o.my_dart().st == D_HAND &&
         (o.me().st == S_FREE || o.me().timer <= 6);
     const i64 soft = bg.cpu_soft_100ns;
-    // Give the wider fire fan its own window. Movement resumes afterwards if time remains.
-    refine_movement(q, beam, throw_window ? soft * 40 / 100 : soft * 64 / 100);
-    deepen_movement(q, beam, throw_window ? soft * 51 / 100 : soft * 75 / 100);
+    const bool focus_turn = q.attack_priority && throw_window && !q.urgent;
+    last_attack_priority = focus_turn;
+    // Preserve A1 as a safety baseline and resume movement with any unused attack budget.
+    const int refine_share = !throw_window ? 64 : (focus_turn ? 30 : 40);
+    const int deep_share = !throw_window ? 75 : (focus_turn ? 38 : 51);
+    refine_movement(q, beam, soft * refine_share / 100);
+    deepen_movement(q, beam, soft * deep_share / 100);
     double score = -1e18;
     Action best{};
     best_movement(beam, candidates, best, score);
@@ -4907,7 +5025,8 @@ struct SearchController {
     const Action walk = best;
     int melee_next = 0;
     int start = bg.sim_steps;
-    search_melee(q, walk, score, best, throw_window ? soft * 61 / 100 : soft, melee_next);
+    const int melee_share = !throw_window ? 100 : (focus_turn ? 49 : 61);
+    search_melee(q, walk, score, best, soft * melee_share / 100, melee_next);
     last_melee_sim = bg.sim_steps - start;
     start = bg.sim_steps;
     int pull = 0;
@@ -5064,12 +5183,13 @@ struct BoomerangBot {
     const long long wall_us = (BudgetGuard::steady_ns() - bg.wall_t0_ns) / 1000;
     char line[192];
     const int len = std::snprintf(line, sizeof(line),
-        "S7 %lld %d %d %lld %lld %lld %d %d %d %d %d %d %d %d\n",
+        "S7 %lld %d %d %lld %lld %lld %d %d %d %d %d %d %d %d %d\n",
         o.t, perception_steps, bg.sim_steps, elapsed / 10, wall_us, chosen.act,
         searched ? searcher.last_a1_sim : 0, searched ? searcher.last_a2_sim : 0,
         searched ? searcher.last_deep_sim : 0, searched ? searcher.last_melee_sim : 0,
         searched ? searcher.last_throw_sim : 0, searched ? searcher.last_recall_sim : 0,
-        searched ? searcher.last_throw_dirs : 0, searched ? searcher.last_throw_trials : 0);
+        searched ? searcher.last_throw_dirs : 0, searched ? searcher.last_throw_trials : 0,
+        searched && searcher.last_attack_priority);
     if (len > 0 && len < static_cast<int>(sizeof(line))) std::cerr.write(line, len);
 #endif
 #ifdef STEP6_DIAG
